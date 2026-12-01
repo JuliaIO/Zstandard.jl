@@ -2475,6 +2475,30 @@ end
 include("prepared.jl")
 
 """
+The dictionary `content` followed by `data`, as one buffer: the content is
+history preceding the data. Small inputs reuse the context's buffer, which
+keeps the content in place from one call to the next.
+"""
+function dict_source!(cc::CompressionContext, content::Vector{UInt8}, data::AbstractVector{UInt8})
+    dlen = length(content); n = length(data)
+    if dlen + n <= SRC_SCRATCH_MAX
+        src = cc.srcbuf
+        if cc.srcdict !== content || length(src) < dlen
+            resize!(src, dlen + n)
+            copyto!(src, 1, content, 1, dlen)
+            cc.srcdict = content
+        else
+            resize!(src, dlen + n)
+        end
+    else
+        src = Vector{UInt8}(undef, dlen + n)
+        copyto!(src, 1, content, 1, dlen)
+    end
+    copyto!(src, dlen + 1, data, firstindex(data), n)
+    return src
+end
+
+"""
     compress_frame!(cc, data, level; checksum=false) -> Vector{UInt8}
 
 Compress `data` as a single Zstandard frame.
@@ -2494,22 +2518,7 @@ function compress_frame!(cc::CompressionContext, data::AbstractVector{UInt8}, le
     n = length(data)
     dlen = dict === nothing ? 0 : length(dict.content)
     if dlen > 0
-        # The dictionary content is history preceding the data. Small inputs
-        # reuse the context's buffer, which keeps the content in place.
-        if dlen + n <= SRC_SCRATCH_MAX
-            src = cc.srcbuf
-            if cc.srcdict !== dict.content || length(src) < dlen
-                resize!(src, dlen + n)
-                copyto!(src, 1, dict.content, 1, dlen)
-                cc.srcdict = dict.content
-            else
-                resize!(src, dlen + n)
-            end
-        else
-            src = Vector{UInt8}(undef, dlen + n)
-            copyto!(src, 1, dict.content, 1, dlen)
-        end
-        copyto!(src, dlen + 1, data, 1, n)
+        src = dict_source!(cc, dict.content, data)
     else
         src = data isa Vector{UInt8} ? data : Vector{UInt8}(data)
     end

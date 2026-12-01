@@ -148,6 +148,38 @@ using Zstd_jll
     @test_throws ArgumentError train_dictionary(train; steps=0)
 end
 
+@testset "Dictionary training internals" begin
+    E = Zstandard.Encoder
+    x = UInt64(5)
+    nxt(n) = (x = x * 6364136223846793005 + 1442695040888963407; Int((x >> 33) % n))
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "{", "}", ":", ",", " "]
+    samples = [Vector{UInt8}(join(words[nxt(13) + 1] for _ in 1:(40 + nxt(80)))) for _ in 1:400]
+    buf = reduce(vcat, samples); n = length(buf); append!(buf, zeros(UInt8, 8))
+    for d in (6, 8), f in (12, 20)
+        nb = n - 7
+        ids, freqs = E.fastcover_ids(buf, nb, d, f)
+        # dense ids, one per hash bucket (the same partition as the buckets)
+        h = GC.@preserve buf [E.fc_hash(pointer(buf) + i, f, d) for i in 0:nb-1]
+        @test length(freqs) == length(unique(h)) && extrema(ids) == (0, length(freqs) - 1)
+        first_of = Dict{Int,Int32}()
+        @test all(i -> get!(first_of, h[i], ids[i]) == ids[i], 1:nb)
+        @test sum(freqs) == nb
+        # selection leaves the shared frequencies untouched (parallel trials)
+        before = copy(freqs)
+        content = E.select_segments(buf, ids, freqs, 2048, 200, d)
+        @test freqs == before && 8 <= length(content) <= 2048
+    end
+    # finalization of samples too large for the prepared tables (loaded instead)
+    content = reduce(vcat, samples[1:20])
+    big = reduce(vcat, samples)                                 # > 32 KiB
+    for level in (1, 3, 6, 19)
+        pd = E.prepare_dictionary(Zstandard.ZstandardDictionary(content); level)
+        @test !E.use_prepared(pd, length(big), nothing)
+        fd = parse_dictionary(finalize_dictionary(content, [samples[1:50]; [big]]; level, dict_size=8192))
+        @test decompress(compress(big; dict=fd, level), fd) == big
+    end
+end
+
 @testset "Long-distance matching" begin
     words = ["alpha", "beta", "gamma", "delta", "\n", " ", "=", "123"]
     x = UInt64(11)
