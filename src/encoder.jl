@@ -14,7 +14,8 @@ module Encoder
 
 using ..XXHash: xxh64, content_checksum, ChecksumState, checksum_update!, checksum_digest
 import ..Decoder: LL_BASE, LL_BITS, ML_BASE, ML_BITS, LL_DEFAULT_NORM, ML_DEFAULT_NORM,
-                  OF_DEFAULT_NORM, MAGIC_NUMBER, BLOCK_SIZE_MAX, ZstandardDictionary, has_entropy
+                  OF_DEFAULT_NORM, MAGIC_NUMBER, BLOCK_SIZE_MAX, ZstandardDictionary, has_entropy,
+                  prefetch
 
 
 const MIN_LEVEL = -7
@@ -935,25 +936,6 @@ end
 @inline is_row(p) = S_GREEDY <= p.strategy <= S_LAZY2
 
 # llvm.prefetch; Julia 1.11+ (LLVM 16+) uses opaque pointers, 1.10 typed ones
-const PREFETCH_IR = VERSION >= v"1.11" ? """
-declare void @llvm.prefetch.p0(ptr, i32, i32, i32)
-define void @entry(i64 %a) #0 {
-  %p = inttoptr i64 %a to ptr
-  call void @llvm.prefetch.p0(ptr %p, i32 0, i32 3, i32 1)
-  ret void
-}
-attributes #0 = { alwaysinline }
-""" : """
-declare void @llvm.prefetch(i8*, i32, i32, i32)
-define void @entry(i64 %a) #0 {
-  %p = inttoptr i64 %a to i8*
-  call void @llvm.prefetch(i8* %p, i32 0, i32 3, i32 1)
-  ret void
-}
-attributes #0 = { alwaysinline }
-"""
-# i64 in the IR: pass a UInt64, so that 32-bit platforms (UInt is 32 bits) compile too
-@inline prefetch(p::Ptr) = Base.llvmcall((PREFETCH_IR, "entry"), Cvoid, Tuple{UInt64}, UInt64(UInt(p)))
 
 @inline function row_prefetch(pos::Ptr{Int32}, tags::Ptr{UInt8}, rbits::Int, rlog::Int, mls::Int, p::Ptr{UInt8})
     rows = (zhash(p, rbits + 8, mls) >> 8) << rlog
