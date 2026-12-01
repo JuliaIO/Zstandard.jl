@@ -910,26 +910,23 @@ end
     return m
 end
 
-# Best match at ip via the row table. Returns (length, offset, next).
-@inline function row_find_best(pos::Ptr{Int32}, tags::Ptr{UInt8}, rbits::Int, rlog::Int, mls::Int,
-                               attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
-                               lowlimit::Int, next::Int, window::Int=typemax(Int) >> 2)
+# Search one row table (positions `pos`, tags and heads `tags`) for the best
+# match at ip, improving on (best, bestoff) with up to `attempts` candidates
+# in [lowl, cur). Returns (best, bestoff, attempts left).
+@inline function row_search(pos::Ptr{Int32}, tags::Ptr{UInt8}, rbits::Int, rlog::Int, mls::Int,
+                            attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                            lowl::Int, cur::Int, best::Int, bestoff::Int, prefetch_next::Bool)
     ilimit = iend - HASH_READ_SIZE
-    cur = pos_of(ip, base)
-    row_insert!(pos, tags, rbits, rlog, mls, base, next, cur)
     h = zhash(ip, rbits + 8, mls)
     row = h >> 8
     rows = row << rlog
     nent = 1 << rlog
     hd = Int(unsafe_load(tags + (1 << (rbits + rlog)), row + 1))
     m = row_tag_mask(tags + rows, h % UInt8, rlog)
-    ip + 1 < ilimit && row_prefetch(pos, tags, rbits, rlog, mls, ip + 1)
+    prefetch_next && ip + 1 < ilimit && row_prefetch(pos, tags, rbits, rlog, mls, ip + 1)
     # rotate so that bit j is slot (hd + j) mod nent: newest first
     emask = nent == 64 ? typemax(UInt64) : (UInt64(1) << nent) - 1
     m = ((m >> hd) | (m << ((nent - hd) & 63))) & emask
-    best = 3
-    bestoff = 0
-    lowl = max(lowlimit, cur - window, 1)          # the window, from this position
     # first pass: prefetch the candidates' data, so the comparisons below
     # overlap their cache misses (as libzstd's match buffer does)
     mm = m; k = attempts
@@ -954,11 +951,56 @@ end
             if l > best
                 best = l
                 bestoff = cur - midx
-                ip + l == iend && break
+                ip + l == iend && (attempts = 0; break)
             end
         end
     end
+    return best, bestoff, attempts
+end
+
+# Best match at ip via the row table. Returns (length, offset, next).
+@inline function row_find_best(pos::Ptr{Int32}, tags::Ptr{UInt8}, rbits::Int, rlog::Int, mls::Int,
+                               attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                               lowlimit::Int, next::Int, window::Int=typemax(Int) >> 2)
+    cur = pos_of(ip, base)
+    row_insert!(pos, tags, rbits, rlog, mls, base, next, cur)
+    lowl = max(lowlimit, cur - window, 1)          # the window, from this position
+    best, bestoff, _ = row_search(pos, tags, rbits, rlog, mls, attempts, base, ip, iend, lowl, cur, 3, 0, true)
     return (bestoff == 0 ? 0 : best), bestoff, cur
+end
+
+# As row_find_best, with an attached dictionary (libzstd's row-hash
+# dictMatchState): the attempts left after the own rows search the
+# dictionary's row table (`dpos`, `dtags`, its own hash and row logs), read-only.
+@inline function row_find_best_dms(pos::Ptr{Int32}, tags::Ptr{UInt8}, rbits::Int, rlog::Int,
+                                   dpos::Ptr{Int32}, dtags::Ptr{UInt8}, drbits::Int, drlog::Int, mls::Int,
+                                   attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                                   lowlimit::Int, next::Int, window::Int)
+    cur = pos_of(ip, base)
+    row_insert!(pos, tags, rbits, rlog, mls, base, next, cur)
+    lowl = max(lowlimit, cur - window, 1)
+    best, bestoff, left = row_search(pos, tags, rbits, rlog, mls, attempts, base, ip, iend, lowl, cur, 3, 0, true)
+    if left > 0
+        best, bestoff, _ = row_search(dpos, dtags, drbits, drlog, mls, left, base, ip, iend, lowl, cur,
+                                      best, bestoff, false)
+    end
+    return (bestoff == 0 ? 0 : best), bestoff, cur
+end
+
+# The match finder for parse_lazy!: binary tree (BT), rows, or rows with an
+# attached dictionary (DMS).
+@inline function lazy_find(::Val{BT}, ::Val{DMS}, ht::Ptr{Int32}, ch, hlog::Int, rbits::Int, rlog::Int,
+                           dpos::Ptr{Int32}, dtags::Ptr{UInt8}, drbits::Int, drlog::Int, dlow::Int, mls::Int,
+                           attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                           lowlimit::Int, next::Int, window::Int) where {BT,DMS}
+    # (for the tree, dpos/dtags are the dictionary's hash table and tree, and
+    # drbits + drlog its hash log, drlog its tree log)
+    BT && DMS && return bt_find_best_dms(ht, ch, hlog, rlog, dpos, Ptr{Int32}(dtags), drbits + drlog, drlog,
+                                         dlow, mls, attempts, base, ip, iend, lowlimit, next, window)
+    BT && return bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+    DMS && return row_find_best_dms(ht, ch, rbits, rlog, dpos, dtags, drbits, drlog, mls, attempts,
+                                    base, ip, iend, lowlimit, next, window)
+    return row_find_best(ht, ch, rbits, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
 end
 
 const K_LAZY_SKIPPING_STEP = 8
@@ -966,15 +1008,20 @@ const K_LAZY_SKIPPING_STEP = 8
 function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ctab::Vector{Int32}, rlog::Int,
                      mls::Int, attempts::Int, depth::Int, base::Ptr{UInt8},
                      istart::Ptr{UInt8}, iend::Ptr{UInt8}, lowlimit::Int, rep1::Int, rep2::Int,
-                     next::Int, window::Int=typemax(Int) >> 2) where {BT}
+                     next::Int, window::Int=typemax(Int) >> 2,
+                     # attached dictionary (rows only): its row table and hash/row logs
+                     dms::Val{DMS}=Val(false), dhtab::Vector{Int32}=Int32[], dctab::Vector{Int32}=Int32[],
+                     dhlog::Int=0, drlog::Int=0, dlow::Int=0) where {BT,DMS}
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
     ip == base && (ip += 1)
     lowp = ptr_of(max(lowlimit, 1), base)
     rbits = hlog - rlog
-    GC.@preserve htab ctab begin
+    drbits = dhlog - drlog
+    GC.@preserve htab ctab dhtab dctab begin
         ht = pointer(htab); ch = BT ? pointer(ctab) : Ptr{UInt8}(pointer(ctab))
+        dpos = pointer(dhtab); dtags = Ptr{UInt8}(pointer(dctab))
         while ip < ilimit
             ml = 0; offset = 0; start = ip + 1; isrep = true
             cur = pos_of(ip, base)
@@ -985,8 +1032,8 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                 start = ip + 1
             end
             if !(depth == 0 && ml > 0)
-                l2, o2, nxt = (BT ? bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window) :
-                                row_find_best(ht, ch, rbits, rlog, mls, attempts, base, ip, iend, lowlimit, next, window))
+                l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                                          attempts, base, ip, iend, lowlimit, next, window)
                 next = nxt
                 if l2 > ml
                     ml = l2; offset = o2; start = ip; isrep = false
@@ -1014,8 +1061,8 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                             ml = mlr; offset = rep1; start = ip; isrep = true
                         end
                     end
-                    l2, o2, nxt = (BT ? bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window) :
-                                row_find_best(ht, ch, rbits, rlog, mls, attempts, base, ip, iend, lowlimit, next, window))
+                    l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                                          attempts, base, ip, iend, lowlimit, next, window)
                     next = nxt
                     gain2 = l2 * 4 - highbit(o2 + 3)
                     ocost = isrep ? 0 : highbit(offset + 3)
@@ -1036,8 +1083,8 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                                 ml = mlr; offset = rep1; start = ip
                             end
                         end
-                        l2, o2, nxt = (BT ? bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window) :
-                                row_find_best(ht, ch, rbits, rlog, mls, attempts, base, ip, iend, lowlimit, next, window))
+                        l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                                          attempts, base, ip, iend, lowlimit, next, window)
                         next = nxt
                         gain2 = l2 * 4 - highbit(o2 + 3)
                         ocost = isrep ? 0 : highbit(offset + 3)
@@ -1564,11 +1611,15 @@ mutable struct CompressionContext
     target_block::Int         # target compressed block size (0: none)
     counts4::Vector{Int32}    # interleaved histogram scratch
     outbuf::Vector{UInt8}     # one-shot output scratch (see OUT_SCRATCH_MAX)
-    # attached prepared dictionary (fast/dfast, small inputs): its tables are
-    # searched in place (see parse_fast_dms!), with their own hash logs
+    # attached prepared dictionary (small inputs): its tables are searched in
+    # place (see parse_fast_dms!, row_find_best_dms), with their own hash logs;
+    # for the row strategies dctab holds the tags and dclog is the row log; for
+    # btlazy2 dctab is the binary tree, dclog its log, and positions <= dlow
+    # may have been overwritten in it
     attached::Bool
     dhtab::Vector{Int32}; dhlog::Int
     dctab::Vector{Int32}; dclog::Int
+    dlow::Int
     # one-shot input buffer [dictionary content | input], kept with the content
     # of `srcdict` in place so a call with the same dictionary copies only its input
     srcbuf::Vector{UInt8}
@@ -1597,7 +1648,7 @@ function CompressionContext()
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
         zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[],
-        false, Int32[], 0, Int32[], 0, UInt8[], UInt8[])
+        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[])
 end
 
 function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::Bool=true)
@@ -2207,10 +2258,20 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
         depth = p.strategy == S_GREEDY ? 0 : p.strategy == S_LAZY ? 1 : 2
         mls = clamp(p.min_match, 4, 6)
         cc.next_to_update = max(cc.next_to_update, lowlimit)
-        if p.strategy == S_BTLAZY2
+        if p.strategy == S_BTLAZY2 && cc.attached
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(true), ss, cc.htab, p.hash_log, cc.ctab,
+                p.chain_log - 1, mls, 1 << p.search_log, depth, base, bstart, bend,
+                lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window,
+                Val(true), cc.dhtab, cc.dctab, cc.dhlog, cc.dclog, cc.dlow)
+        elseif p.strategy == S_BTLAZY2
             cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(true), ss, cc.htab, p.hash_log, cc.ctab,
                 p.chain_log - 1, mls, 1 << p.search_log, depth, base, bstart, bend,
                 lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window)
+        elseif cc.attached
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(false), ss, cc.htab, p.hash_log, cc.ctab,
+                row_log(p), mls, 1 << min(p.search_log, row_log(p)), depth, base, bstart, bend,
+                lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window,
+                Val(true), cc.dhtab, cc.dctab, cc.dhlog, cc.dclog)
         else
             cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(false), ss, cc.htab, p.hash_log, cc.ctab,
                 row_log(p), mls, 1 << min(p.search_log, row_log(p)), depth, base, bstart, bend,

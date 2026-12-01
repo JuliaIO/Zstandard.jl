@@ -372,6 +372,48 @@ extra length pays for its larger offset, as libzstd does. Returns
     return best, bestoff, match_end - 8
 end
 
+# As bt_find_best, with an attached dictionary (libzstd's
+# ZSTD_DUBT_findBetterDictMatch): after the own tree, the dictionary's sorted
+# binary tree (`dht`, `dbt`, its hash and tree logs) is searched read-only for
+# a better match. `dlow`: dictionary positions at or below it may have been
+# overwritten in the tree (it holds the last 2^dbtlog positions).
+@inline function bt_find_best_dms(ht::Ptr{Int32}, bt::Ptr{Int32}, hlog::Int, btlog::Int,
+                                  dht::Ptr{Int32}, dbt::Ptr{Int32}, dhlog::Int, dbtlog::Int, dlow::Int,
+                                  mls::Int, attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                                  lowlimit::Int, next::Int, window::Int)
+    cur = pos_of(ip, base)
+    cur < next && return 0, 0, next
+    best, bestoff, nxt = bt_find_best(ht, bt, hlog, btlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+    ip + best == iend && return best, bestoff, nxt
+    dmask = (1 << dbtlog) - 1
+    windowlow = max(lowlimit, cur - window, 1) - 1
+    offbase = bestoff == 0 ? 999999999 : bestoff + 3
+    midx = Int(unsafe_load(dht, zhash(ip, dhlog, mls) + 1))
+    cls = 0; cll = 0
+    ncomp = attempts
+    while ncomp > 0 && midx > windowlow && midx > dlow
+        ncomp -= 1
+        nx = 2 * (midx & dmask) + 1
+        ml = min(cls, cll)
+        m = ptr_of(midx, base)
+        ml += zcount(ip + ml, m + ml, iend)
+        if ml > best
+            if 4 * (ml - best) > highbit(cur - midx + 1) - highbit(offbase)
+                best = ml; bestoff = cur - midx; offbase = bestoff + 3
+            end
+            ip + ml == iend && break
+        end
+        if unsafe_load(m + ml) < unsafe_load(ip + ml)
+            cls = ml
+            midx = Int(unsafe_load(dbt, nx + 1))      # larger child
+        else
+            cll = ml
+            midx = Int(unsafe_load(dbt, nx))          # smaller child
+        end
+    end
+    return best, bestoff, nxt
+end
+
 """Collect matches at ip with strictly increasing lengths (repeat offsets first)."""
 @inline function collect_matches!(o::OptState, ht::Ptr{Int32}, bt::Ptr{Int32}, hlog::Int, clog::Int,
                                   mls::Int, attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8},
