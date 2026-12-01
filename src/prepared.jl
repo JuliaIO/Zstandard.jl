@@ -34,7 +34,7 @@ struct PreparedDictionary
     htab::Vector{Int32}
     ctab::Vector{Int32}
     next_to_update::Int
-    rlog::Int                     # row log of the row table (greedy to lazy2)
+    hc::Bool                      # greedy to lazy2: hash chains rather than rows
     ll::FSECTable; ml::FSECTable; of::FSECTable
     huf::HufCTable
     has_entropy::Bool
@@ -100,15 +100,16 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
                     ov.hash_log >= 0 ? p.hash_log : min(p.hash_log, p.window_log),
                     p.search_log, p.min_match, p.target_length, p.strategy)
     end
-    # libzstd's CDict uses hash chains rather than rows when its window log is
-    # at most 14 (dictionaries under ~16 KB): every position stays reachable,
-    # where a row of 16 keeps only the latest few of a common prefix (records
-    # start alike), losing the longer matches further back (4% larger output on
-    # small JSON records with a 4 KB dictionary at levels 4 and 6). Rows of 64
-    # come close; the attempts stay 2^search_log.
-    rlog = is_row(p) && prow.window_log <= 14 ? min(6, p.hash_log) : row_log(p)
+    # libzstd's CDict searches hash chains rather than rows when its own window
+    # log is at most 14 (dictionaries under ~16 KB), and so do the inputs using
+    # it: every position stays reachable, where a row keeps only the latest few
+    # of a common prefix (records start alike) and loses the longer matches
+    # further back (4% larger output on small JSON records with a 4 KB
+    # dictionary at levels 4 and 6).
+    hc = uses_hc(CParams(prow.window_log, p.chain_log, p.hash_log, p.search_log, p.min_match,
+                         p.target_length, p.strategy))
     cc = CompressionContext()
-    reset_context!(cc, p, level)
+    reset_context!(cc, p, level; hc)
     apply_dict_entropy!(cc, dict)
     src = dict.content
     GC.@preserve src begin
@@ -117,10 +118,15 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
         # Hash-chain and binary-tree strategies insert positions lazily; do it
         # now for every position whose 8-byte read stays inside the content.
         last = dlen - HASH_READ_SIZE
-        if last >= 1 && S_GREEDY <= p.strategy <= S_LAZY2
+        if last >= 1 && hc
+            mls = clamp(p.min_match, 4, 6)
+            GC.@preserve cc hc_insert!(pointer(cc.htab), pointer(cc.ctab), p.hash_log, p.chain_log, mls,
+                                       base, 1, last + 1)
+            cc.next_to_update = last + 1
+        elseif last >= 1 && S_GREEDY <= p.strategy <= S_LAZY2
             mls = clamp(p.min_match, 4, 6)
             GC.@preserve cc begin
-                rl = rlog
+                rl = row_log(p)
                 row_insert!(pointer(cc.htab), Ptr{UInt8}(pointer(cc.ctab)), p.hash_log - rl, rl, mls,
                             base, 1, last + 1)
             end
@@ -141,7 +147,7 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     copy_ctable!(tables[1], cc.ll_prev); copy_ctable!(tables[2], cc.ml_prev); copy_ctable!(tables[3], cc.of_prev)
     huf = HufCTable(cc.huf_prev.maxsym, cc.huf_prev.tl, copy(cc.huf_prev.nbits), copy(cc.huf_prev.code),
                     zeros(Int, 16), zeros(Int, 16))
-    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), copy(cc.ctab), cc.next_to_update, rlog,
+    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), copy(cc.ctab), cc.next_to_update, hc,
                               tables..., huf, cc.huf_prev_ok)
 end
 
@@ -171,18 +177,19 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
         own = CParams(p.window_log, min(p.chain_log, q.chain_log), min(p.hash_log, q.hash_log),
                       p.search_log, p.min_match, p.target_length, p.strategy)
         # (the optimal parser's 3-byte table indexes the input only: size it so)
-        reset_context!(cc, own, pd.level; h3log=min(HASHLOG3_MAX, q.window_log))
+        reset_context!(cc, own, pd.level; h3log=min(HASHLOG3_MAX, q.window_log), hc=pd.hc)
         cc.attached = true
         cc.dhtab = pd.htab; cc.dhlog = p.hash_log
         cc.dctab = pd.ctab
         bt = p.strategy >= S_BTLAZY2           # binary tree (btlazy2 and the optimal parser)
-        cc.dclog = is_row(p) ? pd.rlog : bt ? p.chain_log - 1 : p.chain_log
-        # tree slots hold the last 2^dclog inserted positions
-        cc.dlow = bt ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : 0
+        cc.dclog = pd.hc ? p.chain_log : is_lazy_family(p) ? row_log(p) : bt ? p.chain_log - 1 : p.chain_log
+        # tree slots hold the last 2^dclog inserted positions; chains end at
+        # the last inserted position
+        cc.dlow = bt ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : pd.hc ? pd.next_to_update - 1 : 0
         # the own tables index the input only (rows insert lazily from here)
         cc.next_to_update = length(pd.dict.content) + 1
     else
-        reset_context!(cc, p, pd.level; clear=false)
+        reset_context!(cc, p, pd.level; clear=false, hc=pd.hc)
         copyto!(cc.htab, pd.htab)
         if !isempty(pd.ctab)
             length(cc.ctab) != length(pd.ctab) && resize!(cc.ctab, length(pd.ctab))
@@ -212,9 +219,5 @@ function use_prepared(pd::PreparedDictionary, n::Integer, level, ov::ParameterOv
         throw(ArgumentError("dictionary was prepared for level $(pd.level), not level $level"))
     ov === NO_OVERRIDES || ov == pd.overrides ||
         throw(ArgumentError("compression parameters are fixed by the prepared dictionary"))
-    p = pd.params
-    # (wide rows are only searched in place: copied, they would need the
-    # context's own row log to match)
-    return 0 <= n && n + length(pd.dict.content) <= 1 << p.window_log &&
-           (n <= attach_cutoff(p) || !is_row(p) || pd.rlog == row_log(p))
+    return 0 <= n && n + length(pd.dict.content) <= 1 << pd.params.window_log
 end

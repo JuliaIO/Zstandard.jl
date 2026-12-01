@@ -69,6 +69,9 @@ Fields (default; libzstd):
 - `train_steps` (8; 4) and `train_d` (0, both 6 and 8; 8): `train_dictionary`'s
   default search (`ZDICT_trainFromBuffer`'s is d=8, steps=4): 0.5% better
   dictionaries for three times the training time.
+- `small_window_hash_chains` (true; true): greedy to lazy2 search hash chains
+  rather than rows when the window is at most 16 KiB (small inputs, and
+  prepared dictionaries under ~16 KB), as libzstd. With false, rows always.
 """
 Base.@kwdef struct Tuning
     dms_far_min4::Int = 4096
@@ -78,6 +81,7 @@ Base.@kwdef struct Tuning
     window_per_position::Bool = true
     train_steps::Int = 8
     train_d::Int = 0
+    small_window_hash_chains::Bool = true
 end
 
 const TUNING_DEFAULT = Tuning()
@@ -124,7 +128,8 @@ end
 # window, chain, hash, search, minMatch, targetLength, strategy: libzstd's
 # tables, one per input size class (ZSTD_defaultCParameters).
 # Greedy/lazy levels find matches with libzstd's row-based match finder (rows
-# of 2^clamp(searchLog, 4, 6) entries; chainLog is unused); btlazy2 and the
+# of 2^clamp(searchLog, 4, 6) entries; chainLog is unused), or with hash chains
+# of 2^chainLog entries for windows of at most 16 KiB; btlazy2 and the
 # optimal parser use a binary tree of 2^(chainLog-1) positions. For the optimal
 # parser, targetLength is the "sufficient" match length.
 # libzstd 1.5.7 parameters for inputs over 256 KiB (or of unknown size)
@@ -321,9 +326,10 @@ with the meaning of libzstd's `ZSTD_c_*` parameters:
 
 - `window_log` (10-30): log2 of the maximum match distance (window size)
 - `hash_log` (6-27): log2 of the main hash table size
-- `chain_log` (6-28): log2 of the chain / secondary table size (unused by the
-  greedy and lazy strategies, whose row-based match finder sizes rows from
-  `search_log`, as in libzstd)
+- `chain_log` (6-28): log2 of the chain / secondary table size (for the
+  greedy and lazy strategies, used only by the hash chains of windows of at
+  most 16 KiB; their row-based match finder sizes rows from `search_log`, as
+  in libzstd)
 - `search_log` (1-26): log2 of the number of match candidates searched
 - `min_match` (3-7): minimum match length searched for (the match finders
   use 4-7 for fast/dfast, 4-6 for greedy/lazy, 3-4 for btopt/btultra)
@@ -933,7 +939,11 @@ end
 # bytes, holds the tags (2^hash_log bytes) followed by one head byte per row.
 @inline row_log(p) = min(clamp(p.search_log, 4, 6), p.hash_log)
 @inline row_tab_len(p) = ((1 << p.hash_log) + (1 << (p.hash_log - row_log(p)))) >> 2 + 1
-@inline is_row(p) = S_GREEDY <= p.strategy <= S_LAZY2
+@inline is_lazy_family(p) = S_GREEDY <= p.strategy <= S_LAZY2
+# libzstd's ZSTD_resolveRowMatchFinderMode: greedy to lazy2 use hash chains
+# for windows of at most 16 KiB, rows otherwise (Tuning.small_window_hash_chains)
+@inline uses_hc(p, t=tuning()) = is_lazy_family(p) && p.window_log <= 14 && t.small_window_hash_chains
+@inline is_row(p) = is_lazy_family(p) && !uses_hc(p)
 
 # llvm.prefetch; Julia 1.11+ (LLVM 16+) uses opaque pointers, 1.10 typed ones
 
@@ -1060,17 +1070,97 @@ end
     return (bestoff == 0 ? 0 : best), bestoff, cur
 end
 
-# The match finder for parse_lazy!: binary tree (BT), rows, or rows with an
-# attached dictionary (DMS).
-@inline function lazy_find(::Val{BT}, ::Val{DMS}, ht::Ptr{Int32}, ch, hlog::Int, rbits::Int, rlog::Int,
+# Hash chains (libzstd's ZSTD_HcFindBestMatch), used by greedy to lazy2 for
+# windows of at most 16 KiB (small inputs and dictionaries), as libzstd: the
+# hash table holds each hash's latest position and the chain table
+# (2^clog entries, indexed by position) the previous position of the same hash.
+# Positions [next, cur) are inserted first. Up to `attempts` candidates are
+# compared, newest first, until the chain leaves the window or wraps.
+@inline function hc_insert!(ht::Ptr{Int32}, ch::Ptr{Int32}, hlog::Int, clog::Int, mls::Int,
+                            base::Ptr{UInt8}, next::Int, target::Int)
+    cmask = (1 << clog) - 1
+    @inbounds for i in next:target-1
+        h = zhash(ptr_of(i, base), hlog, mls) + 1
+        unsafe_store!(ch, unsafe_load(ht, h), (i & cmask) + 1)
+        unsafe_store!(ht, i % Int32, h)
+    end
+    return
+end
+
+# Walk one chain from `m` (positions >= lowl, the chain wrapping below
+# `minchain`), improving on (best, bestoff). Returns (best, bestoff, attempts left).
+@inline function hc_search(ch::Ptr{Int32}, clog::Int, m::Int, minchain::Int, attempts::Int,
+                           base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8}, lowl::Int, cur::Int,
+                           best::Int, bestoff::Int)
+    cmask = (1 << clog) - 1
+    while m >= lowl && attempts > 0
+        attempts -= 1
+        mp = ptr_of(m, base)
+        # only a candidate matching at the current best length can beat it
+        if load32(mp + best - 3) == load32(ip + best - 3)
+            l = zcount(ip, mp, iend)
+            if l > best
+                best = l; bestoff = cur - m
+                ip + l == iend && return best, bestoff, 0
+            end
+        end
+        m <= minchain && break
+        m = Int(unsafe_load(ch, (m & cmask) + 1))
+    end
+    return best, bestoff, attempts
+end
+
+@inline function hc_find_best(ht::Ptr{Int32}, ch::Ptr{Int32}, hlog::Int, clog::Int, mls::Int,
+                              attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                              lowlimit::Int, next::Int, window::Int)
+    cur = pos_of(ip, base)
+    hc_insert!(ht, ch, hlog, clog, mls, base, next, cur)
+    lowl = max(lowlimit, cur - window, 1)
+    m = Int(unsafe_load(ht, zhash(ip, hlog, mls) + 1))
+    best, bestoff, _ = hc_search(ch, clog, m, max(cur - (1 << clog), 0), attempts, base, ip, iend, lowl, cur, 3, 0)
+    return (bestoff == 0 ? 0 : best), bestoff, cur
+end
+
+# As hc_find_best, with an attached dictionary's chains (dht, dch: its hash
+# log dhlog and chain log dclog, holding positions 1..dend) searched in place
+# with the attempts left (libzstd's dictMatchState).
+@inline function hc_find_best_dms(ht::Ptr{Int32}, ch::Ptr{Int32}, hlog::Int, clog::Int,
+                                  dht::Ptr{Int32}, dch::Ptr{Int32}, dhlog::Int, dclog::Int, dend::Int, mls::Int,
+                                  attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                                  lowlimit::Int, next::Int, window::Int)
+    cur = pos_of(ip, base)
+    hc_insert!(ht, ch, hlog, clog, mls, base, next, cur)
+    lowl = max(lowlimit, cur - window, 1)
+    m = Int(unsafe_load(ht, zhash(ip, hlog, mls) + 1))
+    best, bestoff, left = hc_search(ch, clog, m, max(cur - (1 << clog), 0), attempts, base, ip, iend,
+                                    max(lowl, dend + 1), cur, 3, 0)
+    if left > 0
+        d = Int(unsafe_load(dht, zhash(ip, dhlog, mls) + 1))
+        best, bestoff, _ = hc_search(dch, dclog, d, max(dend - (1 << dclog), 0), left, base, ip, iend,
+                                     lowl, cur, best, bestoff)
+    end
+    return (bestoff == 0 ? 0 : best), bestoff, cur
+end
+
+# The match finder for parse_lazy!: binary tree (:bt), rows (:row) or hash
+# chains (:hc), with an attached dictionary searched in place (DMS).
+@inline function lazy_find(::Val{K}, ::Val{DMS}, ht::Ptr{Int32}, ch, hlog::Int, rbits::Int, rlog::Int,
                            dpos::Ptr{Int32}, dtags::Ptr{UInt8}, drbits::Int, drlog::Int, dlow::Int, mls::Int,
                            attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
-                           lowlimit::Int, next::Int, window::Int) where {BT,DMS}
-    # (for the tree, dpos/dtags are the dictionary's hash table and tree, and
-    # drbits + drlog its hash log, drlog its tree log)
-    BT && DMS && return bt_find_best_dms(ht, ch, hlog, rlog, dpos, Ptr{Int32}(dtags), drbits + drlog, drlog,
-                                         dlow, mls, attempts, base, ip, iend, lowlimit, next, window)
-    BT && return bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+                           lowlimit::Int, next::Int, window::Int) where {K,DMS}
+    # (for the tree and chains, dpos/dtags are the dictionary's hash table and
+    # tree or chain table, drbits + drlog its hash log and drlog its tree or
+    # chain log; rlog is the own tree or chain log; for chains, dlow is the
+    # dictionary's last position)
+    if K === :bt
+        DMS && return bt_find_best_dms(ht, ch, hlog, rlog, dpos, Ptr{Int32}(dtags), drbits + drlog, drlog,
+                                       dlow, mls, attempts, base, ip, iend, lowlimit, next, window)
+        return bt_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+    elseif K === :hc
+        DMS && return hc_find_best_dms(ht, ch, hlog, rlog, dpos, Ptr{Int32}(dtags), drbits + drlog, drlog,
+                                       dlow, mls, attempts, base, ip, iend, lowlimit, next, window)
+        return hc_find_best(ht, ch, hlog, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+    end
     DMS && return row_find_best_dms(ht, ch, rbits, rlog, dpos, dtags, drbits, drlog, mls, attempts,
                                     base, ip, iend, lowlimit, next, window)
     return row_find_best(ht, ch, rbits, rlog, mls, attempts, base, ip, iend, lowlimit, next, window)
@@ -1078,13 +1168,13 @@ end
 
 const K_LAZY_SKIPPING_STEP = 8
 
-function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ctab::Vector{Int32}, rlog::Int,
+function parse_lazy!(::Val{K}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ctab::Vector{Int32}, rlog::Int,
                      mls::Int, attempts::Int, depth::Int, base::Ptr{UInt8},
                      istart::Ptr{UInt8}, iend::Ptr{UInt8}, lowlimit::Int, rep1::Int, rep2::Int,
                      next::Int, window::Int=typemax(Int) >> 2,
-                     # attached dictionary (rows only): its row table and hash/row logs
+                     # attached dictionary: its tables and hash and row/tree/chain logs
                      dms::Val{DMS}=Val(false), dhtab::Vector{Int32}=Int32[], dctab::Vector{Int32}=Int32[],
-                     dhlog::Int=0, drlog::Int=0, dlow::Int=0) where {BT,DMS}
+                     dhlog::Int=0, drlog::Int=0, dlow::Int=0) where {K,DMS}
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
@@ -1093,7 +1183,7 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
     rbits = hlog - rlog
     drbits = dhlog - drlog
     GC.@preserve htab ctab dhtab dctab begin
-        ht = pointer(htab); ch = BT ? pointer(ctab) : Ptr{UInt8}(pointer(ctab))
+        ht = pointer(htab); ch = K === :row ? Ptr{UInt8}(pointer(ctab)) : pointer(ctab)
         dpos = pointer(dhtab); dtags = Ptr{UInt8}(pointer(dctab))
         while ip < ilimit
             ml = 0; offset = 0; start = ip + 1; isrep = true
@@ -1105,7 +1195,7 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                 start = ip + 1
             end
             if !(depth == 0 && ml > 0)
-                l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                l2, o2, nxt = lazy_find(Val(K), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
                                           attempts, base, ip, iend, lowlimit, next, window)
                 next = nxt
                 if l2 > ml
@@ -1134,7 +1224,7 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                             ml = mlr; offset = rep1; start = ip; isrep = true
                         end
                     end
-                    l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                    l2, o2, nxt = lazy_find(Val(K), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
                                           attempts, base, ip, iend, lowlimit, next, window)
                     next = nxt
                     gain2 = l2 * 4 - highbit(o2 + 3)
@@ -1156,7 +1246,7 @@ function parse_lazy!(::Val{BT}, ss::SeqStore, htab::Vector{Int32}, hlog::Int, ct
                                 ml = mlr; offset = rep1; start = ip
                             end
                         end
-                        l2, o2, nxt = lazy_find(Val(BT), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
+                        l2, o2, nxt = lazy_find(Val(K), dms, ht, ch, hlog, rbits, rlog, dpos, dtags, drbits, drlog, dlow, mls,
                                           attempts, base, ip, iend, lowlimit, next, window)
                         next = nxt
                         gain2 = l2 * 4 - highbit(o2 + 3)
@@ -1702,6 +1792,8 @@ mutable struct CompressionContext
     srcdict::Vector{UInt8}
     # the encoder tuning, read when the frame starts (reset_context!)
     tuning::Tuning
+    # greedy to lazy2 search hash chains (cc.ctab: 2^chain_log positions), not rows
+    hc::Bool
 end
 
 function default_ctable(norm, al, tabsym, cumul)
@@ -1726,19 +1818,20 @@ function CompressionContext()
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
         zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[],
-        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[], tuning())
+        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[], tuning(), false)
 end
 
 function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::Bool=true,
-                        h3log::Int=min(HASHLOG3_MAX, p.window_log))
+                        h3log::Int=min(HASHLOG3_MAX, p.window_log), hc::Bool=uses_hc(p))
     cc.params = p
     cc.level = level
     cc.tuning = tuning()
+    cc.hc = hc
     hsize = 1 << p.hash_log
     length(cc.htab) != hsize && resize!(cc.htab, hsize)
     clear && fill!(cc.htab, Int32(0))
     if p.strategy == S_DFAST || p.strategy >= S_GREEDY
-        csize = is_row(p) ? row_tab_len(p) : 1 << p.chain_log
+        csize = is_lazy_family(p) && !hc ? row_tab_len(p) : 1 << p.chain_log
         length(cc.ctab) != csize && resize!(cc.ctab, csize)
         clear && fill!(cc.ctab, Int32(0))
     end
@@ -2397,21 +2490,30 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
         mls = clamp(p.min_match, 4, 6)
         cc.next_to_update = max(cc.next_to_update, lowlimit)
         if p.strategy == S_BTLAZY2 && cc.attached
-            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(true), ss, cc.htab, p.hash_log, cc.ctab,
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:bt), ss, cc.htab, p.hash_log, cc.ctab,
                 p.chain_log - 1, mls, 1 << p.search_log, depth, base, bstart, bend,
                 lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window,
                 Val(true), cc.dhtab, cc.dctab, cc.dhlog, cc.dclog, cc.dlow)
         elseif p.strategy == S_BTLAZY2
-            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(true), ss, cc.htab, p.hash_log, cc.ctab,
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:bt), ss, cc.htab, p.hash_log, cc.ctab,
                 p.chain_log - 1, mls, 1 << p.search_log, depth, base, bstart, bend,
                 lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window)
+        elseif cc.hc && cc.attached
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:hc), ss, cc.htab, p.hash_log, cc.ctab,
+                p.chain_log, mls, 1 << p.search_log, depth, base, bstart, bend,
+                lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window,
+                Val(true), cc.dhtab, cc.dctab, cc.dhlog, cc.dclog, cc.dlow)
+        elseif cc.hc
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:hc), ss, cc.htab, p.hash_log, cc.ctab,
+                p.chain_log, mls, 1 << p.search_log, depth, base, bstart, bend,
+                lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window)
         elseif cc.attached
-            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(false), ss, cc.htab, p.hash_log, cc.ctab,
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:row), ss, cc.htab, p.hash_log, cc.ctab,
                 row_log(p), mls, 1 << min(p.search_log, row_log(p)), depth, base, bstart, bend,
                 lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window,
                 Val(true), cc.dhtab, cc.dctab, cc.dhlog, cc.dclog)
         else
-            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(false), ss, cc.htab, p.hash_log, cc.ctab,
+            cc.prep1, cc.prep2, cc.next_to_update = parse_lazy!(Val(:row), ss, cc.htab, p.hash_log, cc.ctab,
                 row_log(p), mls, 1 << min(p.search_log, row_log(p)), depth, base, bstart, bend,
                 lowlimit, cc.prep1, cc.prep2, cc.next_to_update, window)
         end
@@ -2913,7 +3015,7 @@ function rebase!(sc::StreamCompressor, d::Int)
     # (attach_cutoff) are far smaller than the window, so this never happens
     cc.attached && error("internal error: rebasing a stream with an attached dictionary")
     dubt = cc.params.strategy == S_BTLAZY2
-    for t in (is_row(cc.params) ? (cc.htab,) : (cc.htab, cc.ctab))   # row tags are not positions
+    for t in (is_lazy_family(cc.params) && !cc.hc ? (cc.htab,) : (cc.htab, cc.ctab))   # row tags are not positions
         marks = dubt && t === cc.ctab
         @inbounds for i in eachindex(t)
             if marks && iseven(i)
