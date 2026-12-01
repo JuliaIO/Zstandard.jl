@@ -278,12 +278,16 @@ segment sizes `k` from 50 to 2000 in `steps` steps and dmer sizes `d` of 6
 and 8 are each tried by compressing a held-out quarter of the samples,
 in parallel on up to `nthreads` tasks (the result does not depend on it).
 libzstd's `ZDICT_trainFromBuffer` searches less (`d=8, steps=4`): about a
-third of the time, for dictionaries typically 0.5% worse.
+third of the time, for dictionaries typically 0.5% worse. The defaults of `d`
+and `steps` come from the encoder tuning (`Tuning`'s `train_d` and
+`train_steps`; with `TUNING_LIBZSTD`, libzstd's).
 """
 function train_dictionary(samples::AbstractVector{<:AbstractVector{UInt8}}; dict_size::Integer=112640,
                           level::Integer=3, algorithm::Symbol=:fastcover,
-                          k::Union{Nothing,Integer}=nothing, d::Union{Nothing,Integer}=nothing,
-                          steps::Integer=8, f::Integer=20, nthreads::Integer=Threads.nthreads())
+                          k::Union{Nothing,Integer}=nothing,
+                          d::Union{Nothing,Integer}=(tuning().train_d == 0 ? nothing : tuning().train_d),
+                          steps::Integer=tuning().train_steps, f::Integer=20,
+                          nthreads::Integer=Threads.nthreads())
     algorithm in (:fastcover, :cover) || throw(ArgumentError("algorithm must be :fastcover or :cover"))
     d === nothing || d in (6, 8) || throw(ArgumentError("d must be 6 or 8"))
     # as libzstd: 0 < f <= 31 (dmer ids are Int32), and d <= k
