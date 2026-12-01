@@ -12,6 +12,10 @@ Inputs for which dictionary + input exceed the prepared window get parameters
 sized to the input and load the dictionary content afresh instead."""
 const PREPARED_DICT_SRC_HINT = 16 << 10
 
+# libzstd's ZSTD_getCParamRowSize for a CDict (unknown source size): the
+# parameter row is chosen for dictionary content + this many bytes.
+const CDICT_SRC_ADDED = 500
+
 """
     PreparedDictionary
 
@@ -68,7 +72,16 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     level = normalize_level(level)
     ov = parameter_overrides(; kwargs...)
     dlen = length(dict.content)
-    p = compression_parameters(level, dlen + PREPARED_DICT_SRC_HINT, ov)
+    # As libzstd's CDict (ZSTD_createCDict: ZSTD_getCParams with an unknown
+    # source size and the dictionary, i.e. the parameter row for dictionary +
+    # ~500 bytes), whose strategy and search parameters compression uses for
+    # small inputs: with a small dictionary that is the <= 16 KiB row (level 5
+    # is lazy there, not greedy). The window stays sized for dictionary +
+    # PREPARED_DICT_SRC_HINT, which decides the inputs that use these tables.
+    prow = compression_parameters(level, dlen + CDICT_SRC_ADDED, ov)
+    pwin = compression_parameters(level, dlen + PREPARED_DICT_SRC_HINT, ov)
+    p = CParams(max(pwin.window_log, prow.window_log), prow.chain_log, prow.hash_log,
+                prow.search_log, prow.min_match, prow.target_length, prow.strategy)
     if p.strategy <= S_DFAST && ov.hash_log < 0
         # Small inputs search these tables in place (attach_cutoff), so their
         # size costs nothing per call: size the (long) hash table for the
