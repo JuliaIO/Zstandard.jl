@@ -84,6 +84,7 @@ include("xxhash.jl")
 include("regressions.jl")
 include("prepared_attach.jl")
 include("tuning.jl")
+include("decoder_prefetch.jl")
 
 @testset "Aqua.jl" begin
     Aqua.test_all(Zstandard)

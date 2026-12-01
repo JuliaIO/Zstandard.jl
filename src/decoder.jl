@@ -114,6 +114,28 @@ May write up to WILDCOPY_SLACK bytes beyond `op + ml`.
     return nothing
 end
 
+# Prefetch the cache line at `p` into all cache levels (a hint: any address is
+# safe, nothing is read).
+const PREFETCH_IR = VERSION >= v"1.11" ? """
+declare void @llvm.prefetch.p0(ptr, i32, i32, i32)
+define void @entry(i64 %a) #0 {
+  %p = inttoptr i64 %a to ptr
+  call void @llvm.prefetch.p0(ptr %p, i32 0, i32 3, i32 1)
+  ret void
+}
+attributes #0 = { alwaysinline }
+""" : """
+declare void @llvm.prefetch(i8*, i32, i32, i32)
+define void @entry(i64 %a) #0 {
+  %p = inttoptr i64 %a to i8*
+  call void @llvm.prefetch(i8* %p, i32 0, i32 3, i32 1)
+  ret void
+}
+attributes #0 = { alwaysinline }
+"""
+# i64 in the IR: pass a UInt64, so that 32-bit platforms (UInt is 32 bits) compile too
+@inline prefetch(p::Ptr) = Base.llvmcall((PREFETCH_IR, "entry"), Cvoid, Tuple{UInt64}, UInt64(UInt(p)))
+
 # ---------------------------------------------------------------------------
 # Backward bit reader (libzstd BIT_DStream semantics)
 # ---------------------------------------------------------------------------
@@ -552,6 +574,7 @@ mutable struct DecoderState
     tabsym::Vector{UInt8}
     ws::Vector{UInt8}
     wtable::Vector{UInt64}
+    ring::Vector{Int}         # sequences decoded ahead (execute_sequences_long!)
 end
 
 const EMPTY_U64 = UInt64[]
@@ -562,7 +585,8 @@ function DecoderState()
         UInt16[], EMPTY_U16, 0,
         UInt64[], UInt64[], UInt64[], UInt64[0], UInt64[0], UInt64[0],
         EMPTY_U64, EMPTY_U64, EMPTY_U64,
-        zeros(Int16, 256), zeros(UInt16, 256), zeros(UInt8, 4096), zeros(UInt8, 256), UInt64[])
+        zeros(Int16, 256), zeros(UInt16, 256), zeros(UInt8, 4096), zeros(UInt8, 256), UInt64[],
+        zeros(Int, 3 * SEQ_AHEAD))
 end
 
 function reset_frame!(st::DecoderState, dict::Union{Nothing,ZstandardDictionary})
@@ -716,14 +740,40 @@ function decode_compressed_block!(st::DecoderState, src::Ptr{UInt8}, len::Int,
                              ML_DEFAULT_TABLE, 53, ML_MAX_AL, ML_BASE, ML_BITS)
     st.llT = llT; st.ofT = ofT; st.mlT = mlT
     pos > len && zerr("missing sequence bitstream")
+    exec! = use_prefetch_decoder(op, hist, dict, nseq, ofT) ? execute_sequences_long! : execute_sequences!
     GC.@preserve lit llT ofT mlT dict begin
-        op = execute_sequences!(st, nseq, src + pos - 1, len - pos + 1,
+        op = exec!(st, nseq, src + pos - 1, len - pos + 1,
                                 pointer(llT), trailing_zeros(length(llT)),
                                 pointer(ofT), trailing_zeros(length(ofT)),
                                 pointer(mlT), trailing_zeros(length(mlT)),
                                 pointer(lit), nlit, op, hist, olimit, dict)
     end
     return op
+end
+
+# :auto (libzstd's rule below), :always or :never; internal, for tests and benchmarks
+const PREFETCH_DECODER = Ref(:auto)
+
+"""
+Whether a block's sequences are executed with prefetching
+(`execute_sequences_long!`), as libzstd decides: more than 16 MiB of history
+(output so far and dictionary), more than 8 sequences, and offsets with more
+than 22 extra bits making up at least 7/256 of the offset table.
+"""
+function use_prefetch_decoder(op::Ptr{UInt8}, hist::Ptr{UInt8}, dict::Union{Nothing,ZstandardDictionary},
+                              nseq::Int, ofT::Vector{UInt64})
+    m = PREFETCH_DECODER[]
+    m === :always && return nseq > SEQ_AHEAD
+    m === :never && return false
+    nseq > SEQ_AHEAD || return false
+    history = Int(op - hist) + (dict === nothing ? 0 : length(dict.content))
+    history > 1 << 24 || return false
+    long = 0
+    @inbounds for e in ofT
+        fse_nbadd(e) > 22 && (long += 1)
+    end
+    # share of the table, scaled to 256 entries (libzstd's OffFSELog = 8)
+    return long << (8 - trailing_zeros(length(ofT))) >= 7
 end
 
 @noinline function dict_match!(op::Ptr{UInt8}, hist::Ptr{UInt8}, offset::Int, ml::Int,
@@ -746,6 +796,73 @@ end
     return nothing
 end
 
+# One sequence from the bitstream: (literal length, match length, offset), with
+# the repeat offsets and FSE states updated (states not on the last sequence).
+@inline function decode_sequence(b::BitD, llS::Int, mlS::Int, ofS::Int,
+                                 llT::Ptr{UInt64}, mlT::Ptr{UInt64}, ofT::Ptr{UInt64},
+                                 rep1::Int, rep2::Int, rep3::Int, last::Bool)
+    b = bitd_reload(b)
+    lle = unsafe_load(llT, llS + 1)
+    mle = unsafe_load(mlT, mlS + 1)
+    ofe = unsafe_load(ofT, ofS + 1)
+    ofb = fse_nbadd(ofe); mlb = fse_nbadd(mle); llb = fse_nbadd(lle)
+    v, b = bitd_read(b, ofb)
+    ofval = fse_base(ofe) + v
+    v, b = bitd_read(b, mlb)
+    ml = fse_base(mle) + v
+    if ofb + mlb + llb > 31
+        b = bitd_reload(b)
+    end
+    v, b = bitd_read(b, llb)
+    ll = fse_base(lle) + v
+    if ofval > 3
+        offset = ofval - 3
+        rep3 = rep2; rep2 = rep1; rep1 = offset
+    else
+        idx = ofval + (ll == 0)
+        if idx == 1
+            offset = rep1
+        elseif idx == 2
+            offset = rep2
+            rep2 = rep1; rep1 = offset
+        elseif idx == 3
+            offset = rep3
+            rep3 = rep2; rep2 = rep1; rep1 = offset
+        else
+            offset = rep1 - 1
+            offset == 0 && zerr("invalid repeat offset 0 (corrupted)")
+            rep3 = rep2; rep2 = rep1; rep1 = offset
+        end
+    end
+    if !last
+        v, b = bitd_read(b, fse_nbbits(lle)); llS = fse_newstate(lle) + v
+        v, b = bitd_read(b, fse_nbbits(mle)); mlS = fse_newstate(mle) + v
+        v, b = bitd_read(b, fse_nbbits(ofe)); ofS = fse_newstate(ofe) + v
+    end
+    return ll, ml, offset, b, llS, mlS, ofS, rep1, rep2, rep3
+end
+
+# Copy a sequence's literals and match to `op`. Returns (op, lit) after it.
+@inline function exec_sequence!(op::Ptr{UInt8}, lit::Ptr{UInt8}, litend::Ptr{UInt8},
+                                olimit::Ptr{UInt8}, hist::Ptr{UInt8},
+                                dict::Union{Nothing,ZstandardDictionary}, ll::Int, ml::Int, offset::Int)
+    (op + ll + ml > olimit) && zerr("block output too large (corrupted)")
+    (lit + ll > litend) && zerr("literal length exceeds literals (corrupted)")
+    if ll <= 16
+        copy16(op, lit)
+    else
+        unsafe_copyto!(op, lit, ll)
+    end
+    op += ll
+    lit += ll
+    if offset > Int(op - hist)
+        dict_match!(op, hist, offset, ml, dict)
+    else
+        match_copy!(op, offset, ml)
+    end
+    return op + ml, lit
+end
+
 function execute_sequences!(st::DecoderState, nseq::Int, src::Ptr{UInt8}, len::Int,
                             llT::Ptr{UInt64}, llAL::Int, ofT::Ptr{UInt64}, ofAL::Int,
                             mlT::Ptr{UInt64}, mlAL::Int,
@@ -759,62 +876,77 @@ function execute_sequences!(st::DecoderState, nseq::Int, src::Ptr{UInt8}, len::I
     mlS, b = bitd_read(b, mlAL)
     rep1, rep2, rep3 = st.rep1, st.rep2, st.rep3
     for i in 1:nseq
-        b = bitd_reload(b)
-        lle = unsafe_load(llT, llS + 1)
-        mle = unsafe_load(mlT, mlS + 1)
-        ofe = unsafe_load(ofT, ofS + 1)
-        ofb = fse_nbadd(ofe); mlb = fse_nbadd(mle); llb = fse_nbadd(lle)
-        v, b = bitd_read(b, ofb)
-        ofval = fse_base(ofe) + v
-        v, b = bitd_read(b, mlb)
-        ml = fse_base(mle) + v
-        if ofb + mlb + llb > 31
-            b = bitd_reload(b)
-        end
-        v, b = bitd_read(b, llb)
-        ll = fse_base(lle) + v
-        if ofval > 3
-            offset = ofval - 3
-            rep3 = rep2; rep2 = rep1; rep1 = offset
-        else
-            idx = ofval + (ll == 0)
-            if idx == 1
-                offset = rep1
-            elseif idx == 2
-                offset = rep2
-                rep2 = rep1; rep1 = offset
-            elseif idx == 3
-                offset = rep3
-                rep3 = rep2; rep2 = rep1; rep1 = offset
-            else
-                offset = rep1 - 1
-                offset == 0 && zerr("invalid repeat offset 0 (corrupted)")
-                rep3 = rep2; rep2 = rep1; rep1 = offset
-            end
-        end
-        if i < nseq
-            v, b = bitd_read(b, fse_nbbits(lle)); llS = fse_newstate(lle) + v
-            v, b = bitd_read(b, fse_nbbits(mle)); mlS = fse_newstate(mle) + v
-            v, b = bitd_read(b, fse_nbbits(ofe)); ofS = fse_newstate(ofe) + v
-        end
-        # --- execute ---
-        (op + ll + ml > olimit) && zerr("block output too large (corrupted)")
-        (lit + ll > litend) && zerr("literal length exceeds literals (corrupted)")
-        if ll <= 16
-            copy16(op, lit)
-        else
-            unsafe_copyto!(op, lit, ll)
-        end
-        op += ll
-        lit += ll
-        if offset > Int(op - hist)
-            dict_match!(op, hist, offset, ml, dict)
-        else
-            match_copy!(op, offset, ml)
-        end
-        op += ml
+        ll, ml, offset, b, llS, mlS, ofS, rep1, rep2, rep3 =
+            decode_sequence(b, llS, mlS, ofS, llT, mlT, ofT, rep1, rep2, rep3, i == nseq)
+        op, lit = exec_sequence!(op, lit, litend, olimit, hist, dict, ll, ml, offset)
     end
     bitd_finished(b) || zerr("sequence bitstream not fully consumed (corrupted)")
+    st.rep1, st.rep2, st.rep3 = rep1, rep2, rep3
+    rest = Int(litend - lit)
+    op + rest > olimit && zerr("block output too large (corrupted)")
+    unsafe_copyto!(op, lit, rest)
+    return op + rest
+end
+
+# Sequences decoded ahead of the one executed (libzstd's ADVANCED_SEQS).
+const SEQ_AHEAD = 8
+
+# Prefetch the start of the match of a sequence whose literals start `pos`
+# bytes after `hist`; returns the position after the sequence. A match
+# reaching before `hist` comes from the dictionary's end (`dend`).
+@inline function prefetch_match(pos::Int, ll::Int, ml::Int, offset::Int,
+                                hist::Ptr{UInt8}, dend::Ptr{UInt8})
+    pos += ll
+    m = offset > pos ? dend + (pos - offset) : hist + (pos - offset)
+    prefetch(m); prefetch(m + 64)
+    return pos + ml
+end
+
+"""
+As `execute_sequences!`, decoding SEQ_AHEAD sequences ahead of the one it
+executes and prefetching their match sources, so that matches far back in a
+large window do not each wait for memory (libzstd's
+ZSTD_decompressSequencesLong).
+"""
+function execute_sequences_long!(st::DecoderState, nseq::Int, src::Ptr{UInt8}, len::Int,
+                                 llT::Ptr{UInt64}, llAL::Int, ofT::Ptr{UInt64}, ofAL::Int,
+                                 mlT::Ptr{UInt64}, mlAL::Int,
+                                 lit::Ptr{UInt8}, nlit::Int,
+                                 op::Ptr{UInt8}, hist::Ptr{UInt8}, olimit::Ptr{UInt8},
+                                 dict::Union{Nothing,ZstandardDictionary})
+    litend = lit + nlit
+    b = bitd_init(src, len)
+    llS, b = bitd_read(b, llAL)
+    ofS, b = bitd_read(b, ofAL)
+    mlS, b = bitd_read(b, mlAL)
+    rep1, rep2, rep3 = st.rep1, st.rep2, st.rep3
+    ring = st.ring
+    mask = SEQ_AHEAD - 1
+    content = dict === nothing ? UInt8[] : dict.content
+    GC.@preserve ring content begin
+        r = pointer(ring)
+        dend = pointer(content) + length(content)
+        ppos = Int(op - hist)
+        ahead = min(nseq, SEQ_AHEAD)
+        @inbounds for i in 1:nseq
+            ll, ml, offset, b, llS, mlS, ofS, rep1, rep2, rep3 =
+                decode_sequence(b, llS, mlS, ofS, llT, mlT, ofT, rep1, rep2, rep3, i == nseq)
+            if i > ahead
+                k = 3 * ((i - ahead - 1) & mask)
+                op, lit = exec_sequence!(op, lit, litend, olimit, hist, dict,
+                                         unsafe_load(r, k + 1), unsafe_load(r, k + 2), unsafe_load(r, k + 3))
+            end
+            ppos = prefetch_match(ppos, ll, ml, offset, hist, dend)
+            k = 3 * ((i - 1) & mask)
+            unsafe_store!(r, ll, k + 1); unsafe_store!(r, ml, k + 2); unsafe_store!(r, offset, k + 3)
+        end
+        bitd_finished(b) || zerr("sequence bitstream not fully consumed (corrupted)")
+        @inbounds for i in nseq - ahead + 1:nseq
+            k = 3 * ((i - 1) & mask)
+            op, lit = exec_sequence!(op, lit, litend, olimit, hist, dict,
+                                     unsafe_load(r, k + 1), unsafe_load(r, k + 2), unsafe_load(r, k + 3))
+        end
+    end
     st.rep1, st.rep2, st.rep3 = rep1, rep2, rep3
     rest = Int(litend - lit)
     op + rest > olimit && zerr("block output too large (corrupted)")
