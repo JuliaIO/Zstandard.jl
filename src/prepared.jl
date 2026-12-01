@@ -69,7 +69,14 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     ov = parameter_overrides(; kwargs...)
     dlen = length(dict.content)
     p = compression_parameters(level, dlen + PREPARED_DICT_SRC_HINT, ov)
-    if S_GREEDY <= p.strategy <= S_LAZY2
+    if p.strategy <= S_DFAST && ov.hash_log < 0
+        # Small inputs search these tables in place (attach_cutoff), so their
+        # size costs nothing per call: size the (long) hash table for the
+        # dictionary rather than the level's small-input row, which collides
+        # far more often (1.5% larger output on small JSON records at level 1).
+        p = CParams(p.window_log, p.chain_log, max(p.hash_log, min(p.window_log + 1, 16)),
+                    p.search_log, p.min_match, p.target_length, p.strategy)
+    elseif S_GREEDY <= p.strategy <= S_LAZY2
         # The tables are copied on every use, so keep them tight: a chain of
         # 2^window_log entries already covers every dictionary + input position.
         p = CParams(p.window_log,
@@ -115,16 +122,48 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
                               tables..., huf, cc.huf_prev_ok)
 end
 
-"""Set up `cc` from a prepared dictionary (instead of reset_context! + loading the content)."""
-function use_prepared!(cc::CompressionContext, pd::PreparedDictionary)
+"""Largest input for which a prepared dictionary's tables are searched in place
+(attached) rather than copied into the context, per strategy (libzstd's
+attachDictSizeCutoffs)."""
+attach_cutoff(p::CParams) = p.strategy <= S_DFAST ? 8 << 10 :
+                            p.strategy == S_GREEDY ? 16 << 10 :
+                            p.strategy <= S_BTLAZY2 ? 32 << 10 : 256 << 10
+
+"""
+Set up `cc` from a prepared dictionary (instead of reset_context! + loading the
+content), for an input of `n` bytes (-1: unknown). Small inputs attach the
+dictionary: its tables are searched in place and the context's own tables are
+sized for the input, so nothing proportional to the dictionary's tables is
+copied or cleared. Otherwise the tables are copied.
+"""
+function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Integer=-1)
     p = pd.params
-    reset_context!(cc, p, pd.level; clear=false)
-    copyto!(cc.htab, pd.htab)
-    if !isempty(pd.ctab)
-        length(cc.ctab) != length(pd.ctab) && resize!(cc.ctab, length(pd.ctab))
-        copyto!(cc.ctab, pd.ctab)
+    if 0 <= n <= attach_cutoff(p)
+        # own tables sized for the input (never larger than the dictionary's);
+        # everything else, the window included, as prepared
+        q = compression_parameters(pd.level, n, pd.overrides)
+        own = CParams(p.window_log, min(p.chain_log, q.chain_log), min(p.hash_log, q.hash_log),
+                      p.search_log, p.min_match, p.target_length, p.strategy)
+        # (the optimal parser's 3-byte table indexes the input only: size it so)
+        reset_context!(cc, own, pd.level; h3log=min(HASHLOG3_MAX, q.window_log))
+        cc.attached = true
+        cc.dhtab = pd.htab; cc.dhlog = p.hash_log
+        cc.dctab = pd.ctab
+        bt = p.strategy >= S_BTLAZY2           # binary tree (btlazy2 and the optimal parser)
+        cc.dclog = is_row(p) ? row_log(p) : bt ? p.chain_log - 1 : p.chain_log
+        # tree slots hold the last 2^dclog inserted positions
+        cc.dlow = bt ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : 0
+        # the own tables index the input only (rows insert lazily from here)
+        cc.next_to_update = length(pd.dict.content) + 1
+    else
+        reset_context!(cc, p, pd.level; clear=false)
+        copyto!(cc.htab, pd.htab)
+        if !isempty(pd.ctab)
+            length(cc.ctab) != length(pd.ctab) && resize!(cc.ctab, length(pd.ctab))
+            copyto!(cc.ctab, pd.ctab)
+        end
+        cc.next_to_update = pd.next_to_update
     end
-    cc.next_to_update = pd.next_to_update
     d = pd.dict
     cc.rep = d.rep_offsets
     cc.prep1, cc.prep2 = d.rep_offsets[1], d.rep_offsets[2]

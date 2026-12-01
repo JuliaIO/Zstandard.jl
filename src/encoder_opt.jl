@@ -372,12 +372,58 @@ extra length pays for its larger offset, as libzstd does. Returns
     return best, bestoff, match_end - 8
 end
 
+# As bt_find_best, with an attached dictionary (libzstd's
+# ZSTD_DUBT_findBetterDictMatch): after the own tree, the dictionary's sorted
+# binary tree (`dht`, `dbt`, its hash and tree logs) is searched read-only for
+# a better match. `dlow`: dictionary positions at or below it may have been
+# overwritten in the tree (it holds the last 2^dbtlog positions).
+@inline function bt_find_best_dms(ht::Ptr{Int32}, bt::Ptr{Int32}, hlog::Int, btlog::Int,
+                                  dht::Ptr{Int32}, dbt::Ptr{Int32}, dhlog::Int, dbtlog::Int, dlow::Int,
+                                  mls::Int, attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8}, iend::Ptr{UInt8},
+                                  lowlimit::Int, next::Int, window::Int)
+    cur = pos_of(ip, base)
+    cur < next && return 0, 0, next
+    best, bestoff, nxt = bt_find_best(ht, bt, hlog, btlog, mls, attempts, base, ip, iend, lowlimit, next, window)
+    ip + best == iend && return best, bestoff, nxt
+    dmask = (1 << dbtlog) - 1
+    windowlow = max(lowlimit, cur - window, 1) - 1
+    offbase = bestoff == 0 ? 999999999 : bestoff + 3
+    midx = Int(unsafe_load(dht, zhash(ip, dhlog, mls) + 1))
+    cls = 0; cll = 0
+    ncomp = attempts
+    while ncomp > 0 && midx > windowlow && midx > dlow
+        ncomp -= 1
+        nx = 2 * (midx & dmask) + 1
+        ml = min(cls, cll)
+        m = ptr_of(midx, base)
+        ml += zcount(ip + ml, m + ml, iend)
+        if ml > best
+            if 4 * (ml - best) > highbit(cur - midx + 1) - highbit(offbase)
+                best = ml; bestoff = cur - midx; offbase = bestoff + 3
+            end
+            ip + ml == iend && break
+        end
+        if unsafe_load(m + ml) < unsafe_load(ip + ml)
+            cls = ml
+            midx = Int(unsafe_load(dbt, nx + 1))      # larger child
+        else
+            cll = ml
+            midx = Int(unsafe_load(dbt, nx))          # smaller child
+        end
+    end
+    return best, bestoff, nxt
+end
+
 """Collect matches at ip with strictly increasing lengths (repeat offsets first)."""
 @inline function collect_matches!(o::OptState, ht::Ptr{Int32}, bt::Ptr{Int32}, hlog::Int, clog::Int,
                                   mls::Int, attempts::Int, base::Ptr{UInt8}, ip::Ptr{UInt8},
                                   iend::Ptr{UInt8}, lowlimit::Int, next::Int,
                                   r1::Int, r2::Int, r3::Int, ll0::Bool, window::Int=typemax(Int) >> 2,
-                                  sufficient::Int=OPT_NUM)
+                                  sufficient::Int=OPT_NUM,
+                                  # attached dictionary: its hash table and sorted tree (read-only)
+                                  ::Val{DMS}=Val(false), dht::Ptr{Int32}=Ptr{Int32}(0),
+                                  dbt::Ptr{Int32}=Ptr{Int32}(0), dhlog::Int=0, dbtlog::Int=0,
+                                  dlow::Int=0) where {DMS}
     cur = pos_of(ip, base)
     cur < next && return 0, next            # inside a region skipped by the tree update
     btlog = clog - 1
@@ -421,6 +467,7 @@ end
     lg = sm + 1
     match_end = cur + 9
     cls = 0; cll = 0
+    done = false            # no point searching further (libzstd: nbCompares = 0)
     @inbounds while attempts > 0 && midx >= lowlimit
         attempts -= 1
         nxt = 2 * (midx & btmask) + 1
@@ -431,12 +478,12 @@ end
             ml > match_end - midx && (match_end = midx + ml)
             best = ml
             nm += 1; mlens[nm] = ml; moffs[nm] = cur - midx
-            (ml > OPT_NUM || nm == length(mlens)) && break
+            (ml > OPT_NUM || nm == length(mlens)) && (done = true; break)
         end
         # Stop at the end of the block whether or not this match is a new best:
         # ordering it by the byte past the end would break the tree (libzstd
         # never gets here, as it returns once a repcode reaches the end).
-        ip + ml == iend && break
+        ip + ml == iend && (done = true; break)
         if unsafe_load(m + ml) < unsafe_load(ip + ml)
             unsafe_store!(bt, midx % Int32, sm)
             cls = ml
@@ -457,6 +504,34 @@ end
     end
     sm != 0 && unsafe_store!(bt, Int32(0), sm)
     lg != 0 && unsafe_store!(bt, Int32(0), lg)
+    if DMS && !done
+        # The attached dictionary's sorted tree, read-only, with the comparisons
+        # left (libzstd's ZSTD_insertBtAndGetAllMatches for dictMatchState):
+        # matches longer than the best so far are added.
+        dmask = (1 << dbtlog) - 1
+        didx = Int(unsafe_load(dht, zhash(ip, dhlog, mls) + 1))
+        cls = 0; cll = 0
+        @inbounds while attempts > 0 && didx >= lowlimit && didx > dlow
+            attempts -= 1
+            nxt = 2 * (didx & dmask) + 1
+            ml = min(cls, cll)
+            m = ptr_of(didx, base)
+            ml += zcount(ip + ml, m + ml, iend)
+            if ml > best
+                ml > match_end - didx && (match_end = didx + ml)
+                best = ml
+                nm += 1; mlens[nm] = ml; moffs[nm] = cur - didx
+                (ml > OPT_NUM || nm == length(mlens) || ip + ml == iend) && break
+            end
+            if unsafe_load(m + ml) < unsafe_load(ip + ml)
+                cls = ml
+                didx = Int(unsafe_load(dbt, nxt + 1))     # larger child
+            else
+                cll = ml
+                didx = Int(unsafe_load(dbt, nxt))         # smaller child
+            end
+        end
+    end
     return nm, match_end - 8
 end
 
@@ -479,7 +554,11 @@ repeat offsets after that match.
 function parse_opt!(ss::SeqStore, o::OptState, htab::Vector{Int32}, hlog::Int, ctab::Vector{Int32},
                     clog::Int, mls::Int, attempts::Int, sufficient::Int, ultra::Bool,
                     base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8}, lowlimit::Int,
-                    rep::NTuple{3,Int}, next::Int, first::Bool=true, window::Int=typemax(Int) >> 2)
+                    rep::NTuple{3,Int}, next::Int, first::Bool=true, window::Int=typemax(Int) >> 2,
+                    # attached dictionary: its hash table and tree, their logs, and the
+                    # lowest valid tree position (see collect_matches!)
+                    dms::Val{DMS}=Val(false), dhtab::Vector{Int32}=Int32[], dctab::Vector{Int32}=Int32[],
+                    dhlog::Int=0, dbtlog::Int=0, dlow::Int=0) where {DMS}
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
@@ -489,13 +568,15 @@ function parse_opt!(ss::SeqStore, o::OptState, htab::Vector{Int32}, hlog::Int, c
     (first || !o.have_stats) && init_stats!(o, istart, Int(iend - istart), ultra)
     o.h3next = next                      # libzstd: nextToUpdate3 = ms->nextToUpdate
     price = o.price; mlen = o.mlen; offv = o.off; litlen = o.litlen
-    GC.@preserve htab ctab o begin
+    GC.@preserve htab ctab o dhtab dctab begin
         ht = pointer(htab); ch = pointer(ctab)
+        dht = pointer(dhtab); dbt = pointer(dctab)
         while ip < ilimit
             litlen0 = Int(ip - anchor)
             ll0 = litlen0 == 0
             nm, next = collect_matches!(o, ht, ch, hlog, clog, mls, attempts, base, ip, iend,
-                                        lowlimit, next, r1, r2, r3, ll0, window, sufficient)
+                                        lowlimit, next, r1, r2, r3, ll0, window, sufficient,
+                                        dms, dht, dbt, dhlog, dbtlog, dlow)
             if nm == 0
                 ip += 1
                 continue
@@ -566,7 +647,8 @@ function parse_opt!(ss::SeqStore, o::OptState, htab::Vector{Int32}, hlog::Int, c
                     sll0 = litlen[cur + 1] == 0
                     s1 = o.r1[cur + 1]; s2 = o.r2[cur + 1]; s3 = o.r3[cur + 1]
                     nm2, next = collect_matches!(o, ht, ch, hlog, clog, mls, attempts, base, inr,
-                                                 iend, lowlimit, next, s1, s2, s3, sll0, window, sufficient)
+                                                 iend, lowlimit, next, s1, s2, s3, sll0, window, sufficient,
+                                                 dms, dht, dbt, dhlog, dbtlog, dlow)
                     if nm2 == 0
                         cur += 1
                         continue
