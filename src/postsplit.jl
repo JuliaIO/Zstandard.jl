@@ -46,6 +46,7 @@ function trial_cost(cc, st::SplitState, a::Int, b::Int, tail::Bool)
     rep = cc.rep
     ll_t, ll_p, ml_t, ml_p, of_t, of_p, h, hp = cc.ll_t, cc.ll_prev, cc.ml_t, cc.ml_prev, cc.of_t, cc.of_prev, cc.huf, cc.huf_prev
     oks = (cc.ll_prev_ok, cc.ml_prev_ok, cc.of_prev_ok, cc.huf_prev_ok)
+    valid = cc.huf_prev_valid
     oks[1] && copy_ctable!(st.ll, ll_p); oks[2] && copy_ctable!(st.ml, ml_p)
     oks[3] && copy_ctable!(st.of, of_p); oks[4] && copy_huf!(st.huf, hp)
     cc.ss = sub
@@ -55,6 +56,7 @@ function trial_cost(cc, st::SplitState, a::Int, b::Int, tail::Bool)
     cc.rep = rep
     cc.ll_t, cc.ll_prev, cc.ml_t, cc.ml_prev, cc.of_t, cc.of_prev, cc.huf, cc.huf_prev = ll_t, ll_p, ml_t, ml_p, of_t, of_p, h, hp
     cc.ll_prev_ok, cc.ml_prev_ok, cc.of_prev_ok, cc.huf_prev_ok = oks
+    cc.huf_prev_valid = valid
     oks[1] && copy_ctable!(ll_p, st.ll); oks[2] && copy_ctable!(ml_p, st.ml)
     oks[3] && copy_ctable!(of_p, st.of); oks[4] && copy_huf!(hp, st.huf)
     return q - 1 + 3

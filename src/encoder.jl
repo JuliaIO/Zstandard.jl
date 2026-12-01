@@ -659,6 +659,12 @@ end
 # libzstd's ZSTD_compressBlock_fast_dictMatchState_generic: one position at a
 # time; the repcode is checked at ip + 1, then the own table, then the
 # dictionary's. The step grows with the distance from the last match.
+#
+# One departure: a 4-byte match further back than DMS_FAR_MIN4 is skipped. Its
+# offset costs about as much as the four literals it replaces (up to 3% smaller
+# output on small text records with 16-64 KB dictionaries, never larger in
+# test/benchmark/dict_sweep.jl).
+const DMS_FAR_MIN4 = 4096
 function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Vector{Int32}, dhlog::Int,
                          mls::Int, step::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
                          lowlimit::Int, rep1::Int, rep2::Int, window::Int)
@@ -699,6 +705,10 @@ function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Ve
                 end
                 mp = ptr_of(m, base)
                 ml = zcount(ip + 4, mp + 4, iend) + 4
+                if ml == 4 && cur - m > DMS_FAR_MIN4
+                    ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + step
+                    continue
+                end
                 while ip > anchor && mp > lowp && unsafe_load(ip - 1) == unsafe_load(mp - 1)
                     ip -= 1; mp -= 1; ml += 1
                 end
@@ -743,7 +753,8 @@ function parse_dfast_dms!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall
     saved1 = 0; saved2 = 0
     rep2 > maxrep && (saved2 = rep2; rep2 = 0)
     rep1 > maxrep && (saved1 = rep1; rep1 = 0)
-    ok(idx, cur) = idx >= lowlimit && idx > 0 && cur - idx <= window
+    # (strictly before cur: after a skipped match, cur + 1 is already in the long table)
+    ok(idx, cur) = idx >= lowlimit && idx > 0 && 0 < cur - idx <= window
     GC.@preserve hlong hsmall dlong dsmall begin
         hl = pointer(hlong); hs = pointer(hsmall); dl = pointer(dlong); ds = pointer(dsmall)
         @inbounds while ip < ilimit
@@ -796,6 +807,10 @@ function parse_dfast_dms!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall
                     else
                         m = s
                         ml = zcount(ip + 4, ptr_of(m, base) + 4, iend) + 4
+                        if ml == 4 && cur - m > DMS_FAR_MIN4
+                            ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + 1
+                            continue
+                        end
                     end
                 end
                 mp = ptr_of(m, base)
@@ -1596,6 +1611,9 @@ mutable struct CompressionContext
     huf::HufCTable
     huf_prev::HufCTable
     huf_prev_ok::Bool
+    # libzstd's HUF_repeat_valid: the previous table is a dictionary's that
+    # codes every byte value, and no block has built a table since
+    huf_prev_valid::Bool
     lens::Vector{UInt8}
     hsyms::Vector{Int}; hfreq::Vector{Int}; hparent::Vector{Int}
     wnorm::Vector{Int16}; wt::FSECTable; wcounts::Vector{Int}; weights::Vector{UInt8}
@@ -1643,7 +1661,7 @@ function CompressionContext()
         default_ctable(LL_DEFAULT_NORM, 6, tabsym, cumul),
         default_ctable(ML_DEFAULT_NORM, 6, tabsym, cumul),
         default_ctable(OF_DEFAULT_NORM, 5, tabsym, cumul),
-        HufCTable(), HufCTable(), false,
+        HufCTable(), HufCTable(), false, false,
         zeros(UInt8, 256), zeros(Int, 256), zeros(Int, 512), zeros(Int, 512),
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
@@ -1668,6 +1686,7 @@ function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::B
     cc.rep = (1, 4, 8)
     cc.ll_prev_ok = cc.ml_prev_ok = cc.of_prev_ok = false
     cc.huf_prev_ok = false
+    cc.huf_prev_valid = false
     cc.opt.have_stats = false
     # 3-byte hash table for the optimal parser with minMatch 3 (ZSTD_hashLog3)
     o = cc.opt
@@ -1704,6 +1723,7 @@ function apply_dict_entropy!(cc::CompressionContext, dict::ZstandardDictionary)
     end
     huf_codes!(cc.huf_prev, lens, length(ws) - 1, tl)
     cc.huf_prev_ok = true
+    cc.huf_prev_valid = length(ws) == 256 && all(>(0), ws)
     return cc
 end
 
@@ -1877,7 +1897,11 @@ function encode_literals!(cc::CompressionContext, dst::Vector{UInt8}, pos::Int, 
         # ZSTD_minGain: compressed literals must save this much (less for btultra/btultra2)
         strat = Int(cc.params.strategy) + 1                 # libzstd's numbering
         min_gain = (n >> (strat >= 8 ? strat - 1 : 6)) + 2
-        single = n < 256
+        # one stream below 256 literals, or below 1 KiB (a 3-byte header) while
+        # the previous table is a dictionary's valid one, whichever table codes
+        # them (libzstd's ZSTD_compressLiterals): saves the 6-byte jump table
+        # and three streams' padding on small records
+        single = n < 256 || (cc.huf_prev_valid && n < 1024)
         hs = single || n < 1024 ? 3 : (n < 16384 ? 4 : 5)
         tmp = cc.tmp
         if prefer
@@ -1952,6 +1976,7 @@ function encode_literals!(cc::CompressionContext, dst::Vector{UInt8}, pos::Int, 
             # this table becomes the reference for the next block
             cc.huf, cc.huf_prev = cc.huf_prev, cc.huf
             cc.huf_prev_ok = true
+            cc.huf_prev_valid = false
         end
         return pos + csize
     end
@@ -2392,6 +2417,7 @@ function emit_parsed_block!(cc::CompressionContext, out::Vector{UInt8}, pos::Int
         cc.huf_prev_ok = snap.huf_ok
         # A table swapped in during this block is no longer known to the decoder.
         cc.huf_prev_ok = false; cc.ll_prev_ok = false; cc.ml_prev_ok = false; cc.of_prev_ok = false
+        cc.huf_prev_valid = false
         pos = write_block_header!(out, pos, last, 0, n)
         GC.@preserve out unsafe_copyto!(pointer(out, pos), bstart, n)
         return pos + n

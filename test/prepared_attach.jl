@@ -128,7 +128,7 @@ end
             p = Zstandard.frame_header(f).header_size + 1
             ((f[p] >> 1) & 3) == 2 && (f[p + 3] & 3) == 3
         end
-        @test treeless > length(recs) ÷ 2
+        @test treeless > length(recs) ÷ 3       # (libzstd: 166 and 95 of 200)
         c = sum(recs) do r
             Int(ccall((:ZSTD_compress_usingDict, Zstd_jll.libzstd), Csize_t,
                       (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint),
@@ -168,4 +168,101 @@ end
     jl = sum(r -> length(compress(r; dict=pd)), recs)
     @test jl <= 1.01 * c
     @test all(r -> decompress(compress(r; dict=pd); dict) == r, recs[1:20])
+end
+
+# binary records: chunks of a shared library (every byte value occurs)
+function bin_records(n, seed)
+    lib = read(Zstd_jll.libzstd_path)
+    x = UInt64(seed)
+    map(1:n) do _
+        x = x * 6364136223846793005 + 1442695040888963407
+        o = Int((x >> 33) % (length(lib) - 1000)) + 1
+        lib[o:o + 300 + Int((x >> 20) % 500)]
+    end
+end
+
+function libzstd_sizes(recs, dbytes, level)
+    cctx = ccall((:ZSTD_createCCtx, Zstd_jll.libzstd), Ptr{Cvoid}, ())
+    dst = Vector{UInt8}(undef, 1 << 14)
+    s = sum(recs) do r
+        Int(ccall((:ZSTD_compress_usingDict, Zstd_jll.libzstd), Csize_t,
+                  (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint),
+                  cctx, dst, length(dst), r, length(r), dbytes, length(dbytes), level))
+    end
+    ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
+    return s
+end
+
+@testset "Small literal sections with a dictionary's valid table: one stream" begin
+    # libzstd's ZSTD_compressLiterals: while the previous Huffman table is a
+    # dictionary's that codes every byte value (HUF_repeat_valid), literal
+    # sections under 1 KiB use one stream instead of four with a jump table
+    dbytes = train_dictionary(bin_records(400, 1); dict_size=8 * 1024)
+    dict = parse_dictionary(dbytes)
+    recs = bin_records(200, 2)
+    for level in (1, 3, 6, 19)
+        pd = prepare_dictionary(dict; level)
+        cc = Zstandard.Encoder.CompressionContext()
+        Zstandard.Encoder.use_prepared!(cc, pd, 600)
+        @test cc.huf_prev_valid
+        four = 0; big = 0
+        frames = [compress(r; dict=pd) for r in recs]
+        for f in frames
+            p = Zstandard.frame_header(f).header_size + 4
+            lt = f[p] & 3
+            lt >= 2 || continue
+            n = (Int(f[p]) | Int(f[p + 1]) << 8 | Int(f[p + 2]) << 16) >> 4 & 0x3FF
+            n >= 256 && (big += 1)
+            ((f[p] >> 2) & 3) != 0 && (four += 1)
+        end
+        @test big > 0 && four == 0
+        @test all(i -> decompress(frames[i]; dict) == recs[i], eachindex(recs))
+        @test sum(length, frames) <= libzstd_sizes(recs, dbytes, level)
+    end
+    # without a dictionary (or once a block built its own table): four streams from 256
+    cc = Zstandard.Encoder.CompressionContext()
+    Zstandard.Encoder.reset_context!(cc, Zstandard.Encoder.compression_parameters(3, 1000), 3)
+    @test !cc.huf_prev_valid
+end
+
+@testset "Skipped far 4-byte dictionary matches (fast, dfast)" begin
+    # a skipped match leaves the next position already in the long table: the
+    # search must not then match a position with itself (offset 0)
+    dbytes = train_dictionary(bin_records(400, 3); dict_size=8 * 1024)
+    dict = parse_dictionary(dbytes)
+    recs = bin_records(300, 4)
+    for level in (-1, 1, 2, 3, 4)
+        pd = prepare_dictionary(dict; level)
+        frames = [compress(r; dict=pd) for r in recs]
+        @test all(i -> decompress(frames[i]; dict) == recs[i], eachindex(recs))
+        @test all(i -> libzstd_decode(frames[i], dbytes) == recs[i], 1:25)
+        @test sum(length, frames) <= libzstd_sizes(recs, dbytes, level)
+    end
+end
+
+@testset "Small dictionaries: rows wide as libzstd's hash chains" begin
+    # libzstd's CDict uses hash chains below a 16 KiB window (greedy to lazy2);
+    # with rows of 16, records starting alike only reach the latest few
+    # dictionary records and miss longer matches (4% larger at levels 4 and 6)
+    dbytes = train_dictionary([jrec(i) for i in 1:400]; dict_size=4 * 1024)
+    dict = parse_dictionary(dbytes)
+    recs = [jrec(i) for i in 100001:100300]
+    big = reduce(vcat, [jrec(i) for i in 900:1400])                # > 32 KiB
+    for level in (4, 5, 6, 7)
+        pd = prepare_dictionary(dict; level)
+        @test pd.rlog == 6
+        frames = [compress(r; dict=pd) for r in recs]
+        @test all(i -> decompress(frames[i]; dict) == recs[i], eachindex(recs))
+        @test sum(length, frames) <= 1.005 * libzstd_sizes(recs, dbytes, level)
+        # inputs too large to attach load the dictionary instead (the
+        # context's own rows are narrower)
+        @test !Zstandard.Encoder.use_prepared(pd, length(big), nothing)
+        c = compress(big; dict=pd)
+        @test decompress(c; dict) == big && libzstd_decode(c, dbytes) == big
+        @test c == compress(big; level, dict)
+    end
+    # larger dictionaries keep libzstd's rows
+    dbig = parse_dictionary(train_dictionary([jrec(i) for i in 1:2000]; dict_size=32 * 1024))
+    pd = prepare_dictionary(dbig; level=5)
+    @test pd.rlog == Zstandard.Encoder.row_log(pd.params)
 end
