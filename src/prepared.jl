@@ -34,6 +34,7 @@ struct PreparedDictionary
     htab::Vector{Int32}
     ctab::Vector{Int32}
     next_to_update::Int
+    rlog::Int                     # row log of the row table (greedy to lazy2)
     ll::FSECTable; ml::FSECTable; of::FSECTable
     huf::HufCTable
     has_entropy::Bool
@@ -97,6 +98,13 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
                     ov.hash_log >= 0 ? p.hash_log : min(p.hash_log, p.window_log),
                     p.search_log, p.min_match, p.target_length, p.strategy)
     end
+    # libzstd's CDict uses hash chains rather than rows when its window log is
+    # at most 14 (dictionaries under ~16 KB): every position stays reachable,
+    # where a row of 16 keeps only the latest few of a common prefix (records
+    # start alike), losing the longer matches further back (4% larger output on
+    # small JSON records with a 4 KB dictionary at levels 4 and 6). Rows of 64
+    # come close; the attempts stay 2^search_log.
+    rlog = is_row(p) && prow.window_log <= 14 ? min(6, p.hash_log) : row_log(p)
     cc = CompressionContext()
     reset_context!(cc, p, level)
     apply_dict_entropy!(cc, dict)
@@ -110,7 +118,7 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
         if last >= 1 && S_GREEDY <= p.strategy <= S_LAZY2
             mls = clamp(p.min_match, 4, 6)
             GC.@preserve cc begin
-                rl = row_log(p)
+                rl = rlog
                 row_insert!(pointer(cc.htab), Ptr{UInt8}(pointer(cc.ctab)), p.hash_log - rl, rl, mls,
                             base, 1, last + 1)
             end
@@ -131,7 +139,7 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     copy_ctable!(tables[1], cc.ll_prev); copy_ctable!(tables[2], cc.ml_prev); copy_ctable!(tables[3], cc.of_prev)
     huf = HufCTable(cc.huf_prev.maxsym, cc.huf_prev.tl, copy(cc.huf_prev.nbits), copy(cc.huf_prev.code),
                     zeros(Int, 16), zeros(Int, 16))
-    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), copy(cc.ctab), cc.next_to_update,
+    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), copy(cc.ctab), cc.next_to_update, rlog,
                               tables..., huf, cc.huf_prev_ok)
 end
 
@@ -154,7 +162,10 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
     if 0 <= n <= attach_cutoff(p)
         # own tables sized for the input (never larger than the dictionary's);
         # everything else, the window included, as prepared
+        # (one size up from the input's row: fewer collisions, slightly smaller
+        # output at fast and dfast, at no measurable cost)
         q = compression_parameters(pd.level, n, pd.overrides)
+        q = CParams(q.window_log, q.chain_log + 1, q.hash_log + 1, q.search_log, q.min_match, q.target_length, q.strategy)
         own = CParams(p.window_log, min(p.chain_log, q.chain_log), min(p.hash_log, q.hash_log),
                       p.search_log, p.min_match, p.target_length, p.strategy)
         # (the optimal parser's 3-byte table indexes the input only: size it so)
@@ -163,7 +174,7 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
         cc.dhtab = pd.htab; cc.dhlog = p.hash_log
         cc.dctab = pd.ctab
         bt = p.strategy >= S_BTLAZY2           # binary tree (btlazy2 and the optimal parser)
-        cc.dclog = is_row(p) ? row_log(p) : bt ? p.chain_log - 1 : p.chain_log
+        cc.dclog = is_row(p) ? pd.rlog : bt ? p.chain_log - 1 : p.chain_log
         # tree slots hold the last 2^dclog inserted positions
         cc.dlow = bt ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : 0
         # the own tables index the input only (rows insert lazily from here)
@@ -187,6 +198,7 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
         h.maxsym = pd.huf.maxsym; h.tl = pd.huf.tl
         copyto!(h.nbits, pd.huf.nbits); copyto!(h.code, pd.huf.code)
         cc.huf_prev_ok = true
+        cc.huf_prev_valid = h.maxsym == 255 && all(>(0), view(h.nbits, 1:256))
     end
     return cc
 end
@@ -198,5 +210,9 @@ function use_prepared(pd::PreparedDictionary, n::Integer, level, ov::ParameterOv
         throw(ArgumentError("dictionary was prepared for level $(pd.level), not level $level"))
     ov === NO_OVERRIDES || ov == pd.overrides ||
         throw(ArgumentError("compression parameters are fixed by the prepared dictionary"))
-    return 0 <= n && n + length(pd.dict.content) <= 1 << pd.params.window_log
+    p = pd.params
+    # (wide rows are only searched in place: copied, they would need the
+    # context's own row log to match)
+    return 0 <= n && n + length(pd.dict.content) <= 1 << p.window_log &&
+           (n <= attach_cutoff(p) || !is_row(p) || pd.rlog == row_log(p))
 end
