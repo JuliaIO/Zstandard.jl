@@ -647,6 +647,189 @@ function parse_dfast!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall::Ve
     return (rep1 != 0 ? rep1 : saved1), (rep2 != 0 ? rep2 : saved2)
 end
 
+# ---------------------------------------------------------------------------
+# Attached dictionary ("dictMatchState", as libzstd for small inputs): the
+# prepared dictionary's tables are searched in place, read-only, instead of
+# being copied into the context. The context's own tables are sized for the
+# input and hold only its positions; the dictionary content precedes the
+# input in the same buffer (positions 1:dlen), so a dictionary match is an
+# ordinary match into earlier data and needs no two-segment counting.
+# ---------------------------------------------------------------------------
+
+# libzstd's ZSTD_compressBlock_fast_dictMatchState_generic: one position at a
+# time; the repcode is checked at ip + 1, then the own table, then the
+# dictionary's. The step grows with the distance from the last match.
+function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Vector{Int32}, dhlog::Int,
+                         mls::Int, step::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
+                         lowlimit::Int, rep1::Int, rep2::Int, window::Int)
+    ilimit = iend - HASH_READ_SIZE
+    anchor = istart
+    ip = istart
+    lowp = ptr_of(lowlimit, base)
+    ip == lowp && (ip += 1)
+    maxrep = pos_of(ip, base) - lowlimit
+    saved1 = 0; saved2 = 0
+    rep2 > maxrep && (saved2 = rep2; rep2 = 0)
+    rep1 > maxrep && (saved1 = rep1; rep1 = 0)
+    step = max(step, 1)
+    GC.@preserve htab dhtab begin
+        ht = pointer(htab); dt = pointer(dhtab)
+        @inbounds while ip < ilimit
+            cur = pos_of(ip, base)
+            h = zhash(ip, hlog, mls)
+            midx = Int(unsafe_load(ht, h + 1))
+            unsafe_store!(ht, cur % Int32, h + 1)
+            if rep1 > 0 && load32(ip + 1 - rep1) == load32(ip + 1)
+                ml = zcount(ip + 5, ip + 5 - rep1, iend) + 4
+                ip += 1
+                store_seq!(ss, anchor, Int(ip - anchor), rep1, ml)
+            else
+                m = 0
+                if midx > 0 && cur - midx <= window && load32(ptr_of(midx, base)) == load32(ip)
+                    m = midx
+                else
+                    didx = Int(unsafe_load(dt, zhash(ip, dhlog, mls) + 1))
+                    if didx >= lowlimit && didx > 0 && cur - didx <= window && load32(ptr_of(didx, base)) == load32(ip)
+                        m = didx
+                    end
+                end
+                if m == 0
+                    ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + step
+                    continue
+                end
+                mp = ptr_of(m, base)
+                ml = zcount(ip + 4, mp + 4, iend) + 4
+                while ip > anchor && mp > lowp && unsafe_load(ip - 1) == unsafe_load(mp - 1)
+                    ip -= 1; mp -= 1; ml += 1
+                end
+                rep2 = rep1; rep1 = Int(ip - mp)
+                store_seq!(ss, anchor, Int(ip - anchor), rep1, ml)
+            end
+            ip += ml
+            anchor = ip
+            if ip <= ilimit
+                p2 = ptr_of(cur + 2, base)
+                unsafe_store!(ht, (cur + 2) % Int32, zhash(p2, hlog, mls) + 1)
+                unsafe_store!(ht, pos_of(ip - 2, base) % Int32, zhash(ip - 2, hlog, mls) + 1)
+                while rep2 > 0 && ip <= ilimit && pos_of(ip, base) - rep2 >= lowlimit && load32(ip) == load32(ip - rep2)
+                    rl = zcount(ip + 4, ip + 4 - rep2, iend) + 4
+                    rep1, rep2 = rep2, rep1
+                    unsafe_store!(ht, pos_of(ip, base) % Int32, zhash(ip, hlog, mls) + 1)
+                    store_seq!(ss, anchor, 0, rep1, rl)
+                    ip += rl
+                    anchor = ip
+                end
+            end
+        end
+    end
+    store_last_literals!(ss, anchor, Int(iend - anchor))
+    saved2 = (saved1 != 0 && rep1 != 0) ? saved1 : saved2
+    return (rep1 != 0 ? rep1 : saved1), (rep2 != 0 ? rep2 : saved2)
+end
+
+# libzstd's ZSTD_compressBlock_doubleFast_dictMatchState_generic: long (8-byte)
+# and short (mls-byte) candidates from the own tables, then the dictionary's;
+# a short match is upgraded by a long match at the next position.
+function parse_dfast_dms!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall::Vector{Int32}, hslog::Int,
+                          dlong::Vector{Int32}, dllog::Int, dsmall::Vector{Int32}, dslog::Int,
+                          mls::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
+                          lowlimit::Int, rep1::Int, rep2::Int, window::Int)
+    ilimit = iend - HASH_READ_SIZE
+    anchor = istart
+    ip = istart
+    lowp = ptr_of(lowlimit, base)
+    ip == lowp && (ip += 1)
+    maxrep = pos_of(ip, base) - lowlimit
+    saved1 = 0; saved2 = 0
+    rep2 > maxrep && (saved2 = rep2; rep2 = 0)
+    rep1 > maxrep && (saved1 = rep1; rep1 = 0)
+    ok(idx, cur) = idx >= lowlimit && idx > 0 && cur - idx <= window
+    GC.@preserve hlong hsmall dlong dsmall begin
+        hl = pointer(hlong); hs = pointer(hsmall); dl = pointer(dlong); ds = pointer(dsmall)
+        @inbounds while ip < ilimit
+            cur = pos_of(ip, base)
+            h2 = zhash(ip, hllog, 8); h = zhash(ip, hslog, mls)
+            idxl = Int(unsafe_load(hl, h2 + 1)); idxs = Int(unsafe_load(hs, h + 1))
+            unsafe_store!(hl, cur % Int32, h2 + 1); unsafe_store!(hs, cur % Int32, h + 1)
+            if rep1 > 0 && load32(ip + 1 - rep1) == load32(ip + 1)
+                ml = zcount(ip + 5, ip + 5 - rep1, iend) + 4
+                ip += 1
+                store_seq!(ss, anchor, Int(ip - anchor), rep1, ml)
+            else
+                m = 0; ml = 0
+                # long match: own table, then the dictionary's
+                if ok(idxl, cur) && load64(ptr_of(idxl, base)) == load64(ip)
+                    m = idxl
+                else
+                    d = Int(unsafe_load(dl, zhash(ip, dllog, 8) + 1))
+                    ok(d, cur) && load64(ptr_of(d, base)) == load64(ip) && (m = d)
+                end
+                if m != 0
+                    ml = zcount(ip + 8, ptr_of(m, base) + 8, iend) + 8
+                else
+                    # short match, then a long match at ip + 1 may replace it
+                    s = 0
+                    if ok(idxs, cur) && load32(ptr_of(idxs, base)) == load32(ip)
+                        s = idxs
+                    else
+                        d = Int(unsafe_load(ds, zhash(ip, dslog, mls) + 1))
+                        ok(d, cur) && load32(ptr_of(d, base)) == load32(ip) && (s = d)
+                    end
+                    if s == 0
+                        ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + 1
+                        continue
+                    end
+                    ip1 = ip + 1
+                    h3 = zhash(ip1, hllog, 8)
+                    idxl3 = Int(unsafe_load(hl, h3 + 1))
+                    unsafe_store!(hl, (cur + 1) % Int32, h3 + 1)
+                    l3 = 0
+                    if ok(idxl3, cur + 1) && load64(ptr_of(idxl3, base)) == load64(ip1)
+                        l3 = idxl3
+                    else
+                        d = Int(unsafe_load(dl, zhash(ip1, dllog, 8) + 1))
+                        ok(d, cur + 1) && load64(ptr_of(d, base)) == load64(ip1) && (l3 = d)
+                    end
+                    if l3 != 0
+                        ip = ip1; m = l3
+                        ml = zcount(ip + 8, ptr_of(m, base) + 8, iend) + 8
+                    else
+                        m = s
+                        ml = zcount(ip + 4, ptr_of(m, base) + 4, iend) + 4
+                    end
+                end
+                mp = ptr_of(m, base)
+                while ip > anchor && mp > lowp && unsafe_load(ip - 1) == unsafe_load(mp - 1)
+                    ip -= 1; mp -= 1; ml += 1
+                end
+                rep2 = rep1; rep1 = Int(ip - mp)
+                store_seq!(ss, anchor, Int(ip - anchor), rep1, ml)
+            end
+            ip += ml
+            anchor = ip
+            if ip <= ilimit
+                ins = ptr_of(cur + 2, base)
+                unsafe_store!(hl, (cur + 2) % Int32, zhash(ins, hllog, 8) + 1)
+                unsafe_store!(hl, pos_of(ip - 2, base) % Int32, zhash(ip - 2, hllog, 8) + 1)
+                unsafe_store!(hs, (cur + 2) % Int32, zhash(ins, hslog, mls) + 1)
+                unsafe_store!(hs, pos_of(ip - 1, base) % Int32, zhash(ip - 1, hslog, mls) + 1)
+                while rep2 > 0 && ip <= ilimit && pos_of(ip, base) - rep2 >= lowlimit && load32(ip) == load32(ip - rep2)
+                    rl = zcount(ip + 4, ip + 4 - rep2, iend) + 4
+                    rep1, rep2 = rep2, rep1
+                    unsafe_store!(hs, pos_of(ip, base) % Int32, zhash(ip, hslog, mls) + 1)
+                    unsafe_store!(hl, pos_of(ip, base) % Int32, zhash(ip, hllog, 8) + 1)
+                    store_seq!(ss, anchor, 0, rep1, rl)
+                    ip += rl
+                    anchor = ip
+                end
+            end
+        end
+    end
+    store_last_literals!(ss, anchor, Int(iend - anchor))
+    saved2 = (saved1 != 0 && rep1 != 0) ? saved1 : saved2
+    return (rep1 != 0 ? rep1 : saved1), (rep2 != 0 ? rep2 : saved2)
+end
+
 # Row-based match finder (libzstd's ZSTD_row_*), used by the greedy and lazy
 # strategies. The hash table is split into rows of 2^rlog entries; each row
 # keeps the most recent positions whose hash falls in it as a ring (newest at
@@ -1124,6 +1307,10 @@ function write_fse_header!(dst::Vector{UInt8}, pos::Int, norm::Vector{Int16}, ma
     return pos
 end
 
+# log2 of normalized counts (at most 2^9: LL_MAX_AL/ML_MAX_AL), for fse_cost
+const LOG2_NORM = [log2(p) for p in 1:1 << 9]
+@inline log2norm(p::Int) = p <= length(LOG2_NORM) ? (@inbounds LOG2_NORM[p]) : log2(p)
+
 """Approximate cost in bits of coding `counts` with `norm` (Inf if a symbol is missing)."""
 function fse_cost(counts::Vector{Int}, maxsym::Int, norm::AbstractVector{Int16}, nmax::Int, al::Int)
     cost = 0.0
@@ -1134,7 +1321,7 @@ function fse_cost(counts::Vector{Int}, maxsym::Int, norm::AbstractVector{Int16},
         p = Int(norm[s])
         p == 0 && return Inf
         p == -1 && (p = 1)
-        cost += c * (al - log2(p))
+        cost += c * (al - log2norm(p))
     end
     return cost
 end
@@ -1333,6 +1520,7 @@ Reusable compression state (match-finder tables, entropy tables, scratch
 buffers). Not thread-safe; use one per task.
 """
 const OUT_SCRATCH_MAX = 1 << 26     # 64 MiB
+const SRC_SCRATCH_MAX = 1 << 20     # dictionary + input kept in a context (one-shot)
 
 mutable struct CompressionContext
     params::CParams
@@ -1376,6 +1564,15 @@ mutable struct CompressionContext
     target_block::Int         # target compressed block size (0: none)
     counts4::Vector{Int32}    # interleaved histogram scratch
     outbuf::Vector{UInt8}     # one-shot output scratch (see OUT_SCRATCH_MAX)
+    # attached prepared dictionary (fast/dfast, small inputs): its tables are
+    # searched in place (see parse_fast_dms!), with their own hash logs
+    attached::Bool
+    dhtab::Vector{Int32}; dhlog::Int
+    dctab::Vector{Int32}; dclog::Int
+    # one-shot input buffer [dictionary content | input], kept with the content
+    # of `srcdict` in place so a call with the same dictionary copies only its input
+    srcbuf::Vector{UInt8}
+    srcdict::Vector{UInt8}
 end
 
 function default_ctable(norm, al, tabsym, cumul)
@@ -1399,7 +1596,8 @@ function CompressionContext()
         zeros(UInt8, 256), zeros(Int, 256), zeros(Int, 512), zeros(Int, 512),
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
-        zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[])
+        zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[],
+        false, Int32[], 0, Int32[], 0, UInt8[], UInt8[])
 end
 
 function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::Bool=true)
@@ -1430,6 +1628,7 @@ function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::B
     end
     cc.savings = 0
     cc.target_block = 0
+    cc.attached = false
     return cc
 end
 
@@ -1755,6 +1954,24 @@ function select_mode!(cc::CompressionContext, codes::Vector{UInt8}, nseq::Int, m
         rle.maxsym = maxsym
         return MODE_RLE, rle, pos + 1
     end
+    if cc.params.strategy <= S_GREEDY
+        # libzstd's ZSTD_selectEncodingType for strategies below lazy: no cost
+        # estimates. Repeat a valid previous table for up to 1000 sequences,
+        # use the predefined table for few sequences or a flat distribution,
+        # and otherwise build a new table.
+        if prev_ok && nseq < 1000 && fse_cost(counts, maxsym, prev.norm, prev.maxsym, prev.al) < Inf
+            return MODE_REPEAT, prev, pos
+        end
+        dyn_min = ((1 << def_al) * (10 - (Int(cc.params.strategy) + 1))) >> 3
+        if nseq < dyn_min || largest < nseq >> (def_al - 1)
+            return MODE_PREDEF, def, pos
+        end
+        al = optimal_table_log(max_al, nseq, maxsym)
+        normalize_counts!(cc.norm, counts, nseq, maxsym, al)
+        build_ctable!(cur, cc.norm, maxsym, al, cc.tabsym, cc.cumul)
+        pos = write_fse_header!(dst, pos, cc.norm, maxsym, al)
+        return MODE_FSE, cur, pos
+    end
     predef_cost = fse_cost(counts, maxsym, def.norm, def.maxsym, def_al)
     repeat_cost = prev_ok ? fse_cost(counts, maxsym, prev.norm, prev.maxsym, prev.al) : Inf
     fse_c = Inf
@@ -1966,7 +2183,15 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
         return
     end
     mls = clamp(p.min_match, 4, 7)
-    if p.strategy == S_FAST
+    if cc.attached && p.strategy == S_FAST
+        cc.prep1, cc.prep2 = parse_fast_dms!(ss, cc.htab, p.hash_log, cc.dhtab, cc.dhlog, mls,
+                                             p.target_length, base, bstart, bend, lowlimit,
+                                             cc.prep1, cc.prep2, window)
+    elseif cc.attached && p.strategy == S_DFAST
+        cc.prep1, cc.prep2 = parse_dfast_dms!(ss, cc.htab, p.hash_log, cc.ctab, p.chain_log,
+                                              cc.dhtab, cc.dhlog, cc.dctab, cc.dclog, mls,
+                                              base, bstart, bend, lowlimit, cc.prep1, cc.prep2, window)
+    elseif p.strategy == S_FAST
         step = p.target_length + 1
         cc.prep1, cc.prep2 = parse_fast!(ss, cc.htab, p.hash_log, mls, step, base, bstart, bend,
                                          lowlimit, cc.prep1, cc.prep2, window)
@@ -2135,9 +2360,21 @@ function compress_frame!(cc::CompressionContext, data::AbstractVector{UInt8}, le
     n = length(data)
     dlen = dict === nothing ? 0 : length(dict.content)
     if dlen > 0
-        # The dictionary content is history preceding the data.
-        src = Vector{UInt8}(undef, dlen + n)
-        copyto!(src, 1, dict.content, 1, dlen)
+        # The dictionary content is history preceding the data. Small inputs
+        # reuse the context's buffer, which keeps the content in place.
+        if dlen + n <= SRC_SCRATCH_MAX
+            src = cc.srcbuf
+            if cc.srcdict !== dict.content || length(src) < dlen
+                resize!(src, dlen + n)
+                copyto!(src, 1, dict.content, 1, dlen)
+                cc.srcdict = dict.content
+            else
+                resize!(src, dlen + n)
+            end
+        else
+            src = Vector{UInt8}(undef, dlen + n)
+            copyto!(src, 1, dict.content, 1, dlen)
+        end
         copyto!(src, dlen + 1, data, 1, n)
     else
         src = data isa Vector{UInt8} ? data : Vector{UInt8}(data)
@@ -2151,7 +2388,7 @@ function compress_frame!(cc::CompressionContext, data::AbstractVector{UInt8}, le
     end
     if prepared !== nothing
         p = prepared.params
-        use_prepared!(cc, prepared)
+        use_prepared!(cc, prepared, n)
     else
         reset_context!(cc, p, Int(level))
         dict === nothing || apply_dict_entropy!(cc, dict)
@@ -2415,7 +2652,8 @@ function stream_setup!(sc::StreamCompressor, pd::Union{Nothing,PreparedDictionar
     dlen = dict === nothing ? 0 : length(dict.content)
     if pd !== nothing
         p = pd.params
-        use_prepared!(cc, pd)
+        # the input size is known here: pledged, or the whole stream (deferred start)
+        use_prepared!(cc, pd, sc.pledged >= 0 ? sc.pledged : sc.total)
     else
         # parameters for the pledged size, else the size hint (ZSTD_c_srcSizeHint)
         expect = sc.pledged >= 0 ? sc.pledged : sc.size_hint
@@ -2462,6 +2700,9 @@ end
 # Shift tables and buffer down by `d` bytes (a multiple of sc.gran).
 function rebase!(sc::StreamCompressor, d::Int)
     cc = sc.cc
+    # an attached dictionary's tables cannot be shifted; inputs that attach
+    # (attach_cutoff) are far smaller than the window, so this never happens
+    cc.attached && error("internal error: rebasing a stream with an attached dictionary")
     dubt = cc.params.strategy == S_BTLAZY2
     for t in (is_row(cc.params) ? (cc.htab,) : (cc.htab, cc.ctab))   # row tags are not positions
         marks = dubt && t === cc.ctab
