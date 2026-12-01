@@ -7,18 +7,27 @@ const DICT_MAGIC_W = 0xEC30A437
     d == 6 ? Int(((load64(p) << 16) * PRIME6) >> (64 - f)) : Int((load64(p) * PRIME8) >> (64 - f))
 
 """
-Dmer ids for fastCover: a hash of the `d` bytes at each position (2^f ids);
-`freqs[id]` counts every occurrence.
+Dmer ids for fastCover: a hash of the `d` bytes at each position (2^f
+buckets); `freqs[id]` counts every occurrence. The buckets are renumbered in
+order of first use, so ids are dense (at most one per position): selection
+then works on arrays sized for the samples rather than for 2^f buckets,
+which keeps them in cache. Collisions are unchanged.
 """
 function fastcover_ids(buf::Vector{UInt8}, nbdmers::Int, d::Int, f::Int)
     ids = Vector{Int32}(undef, nbdmers)
-    freqs = zeros(UInt32, 1 << f)
+    dense = zeros(Int32, 1 << f)            # bucket -> id + 1 (0: unused)
+    freqs = UInt32[]
     GC.@preserve buf begin
         p = pointer(buf)
         @inbounds for i in 0:nbdmers-1
-            h = fc_hash(p + i, f, d)
-            ids[i + 1] = h % Int32
-            freqs[h + 1] += 1
+            h = fc_hash(p + i, f, d) + 1
+            id = dense[h]
+            if id == 0
+                push!(freqs, 0)
+                id = dense[h] = length(freqs) % Int32
+            end
+            ids[i + 1] = id - Int32(1)
+            freqs[id] += 1
         end
     end
     return ids, freqs
@@ -59,13 +68,15 @@ end
 Build dictionary content of at most `capacity` bytes from `buf` (training
 samples concatenated; at least 8 bytes of padding after them), selecting the
 best segments of `k` bytes epoch by epoch as fastCover / COVER do, given each
-position's dmer id and the ids' frequencies (consumed). Returns the content
+position's dmer id and the ids' frequencies (not modified: a selected
+segment's dmers count no more in a copy, as libzstd's). Returns the content
 (most useful segments last).
 """
 function select_segments(buf::Vector{UInt8}, ids::Vector{Int32}, freqs::Vector{UInt32},
                          capacity::Int, k::Int, d::Int)
     nbdmers = length(ids)
     nbdmers < 1 && return UInt8[]
+    freqs = copy(freqs)
     segfreqs = zeros(UInt16, length(freqs))
     dict = Vector{UInt8}(undef, capacity)
     tail = capacity
@@ -137,20 +148,27 @@ function fastcover_content(buf::Vector{UInt8}, ntrain::Int, capacity::Int, k::In
     return select_segments(buf, ids, freqs, capacity, k, d)
 end
 
-"""Parse `sample` with `content` as history and accumulate sequence statistics."""
-function accumulate_stats!(cc::CompressionContext, content::Vector{UInt8}, sample::AbstractVector{UInt8},
-                           level::Int, lit::Vector{Int}, llc::Vector{Int}, mlc::Vector{Int}, ofc::Vector{Int})
-    dlen = length(content)
+"""
+Parse `sample` with the prepared dictionary `pd` as history and accumulate
+sequence statistics. Its tables are searched in place (or copied, for large
+samples), as libzstd's ZDICT_analyzeEntropy uses one CDict for all samples.
+"""
+function accumulate_stats!(cc::CompressionContext, pd::PreparedDictionary, sample::AbstractVector{UInt8},
+                           lit::Vector{Int}, llc::Vector{Int}, mlc::Vector{Int}, ofc::Vector{Int})
     n = length(sample)
     n == 0 && return
-    src = Vector{UInt8}(undef, dlen + n)
-    copyto!(src, 1, content, 1, dlen)
-    copyto!(src, dlen + 1, sample, firstindex(sample), n)
-    p = compression_parameters(level, n + dlen)
-    reset_context!(cc, p, level)
+    content = pd.dict.content
+    dlen = length(content)
+    src = dict_source!(cc, content, sample)
+    prepared = use_prepared(pd, n, nothing)
+    if prepared
+        use_prepared!(cc, pd, n)
+    else
+        reset_context!(cc, compression_parameters(pd.level, n + dlen, pd.overrides), pd.level)
+    end
     GC.@preserve src begin
         base = pointer(src)
-        load_dict!(cc, base, dlen)
+        prepared || load_dict!(cc, base, dlen)
         off = dlen
         r1, r2, r3 = 1, 4, 8
         while off < dlen + n
@@ -192,8 +210,9 @@ function finalize_dictionary(content::AbstractVector{UInt8}, samples::AbstractVe
     offcode_max = highbit(cap + (128 << 10))
     lit = ones(Int, 256); llc = ones(Int, 36); mlc = ones(Int, 53); ofc = ones(Int, offcode_max + 1)
     cc = CompressionContext()
+    pd = prepare_dictionary(ZstandardDictionary(content); level=Int(level))
     for smp in samples
-        accumulate_stats!(cc, content, smp, Int(level), lit, llc, mlc, ofc)
+        accumulate_stats!(cc, pd, smp, lit, llc, mlc, ofc)
     end
     # entropy header
     hdr = zeros(UInt8, 2048)
@@ -258,6 +277,8 @@ Parameters not given are optimized, as `ZDICT_optimizeTrainFromBuffer_*`:
 segment sizes `k` from 50 to 2000 in `steps` steps and dmer sizes `d` of 6
 and 8 are each tried by compressing a held-out quarter of the samples,
 in parallel on up to `nthreads` tasks (the result does not depend on it).
+libzstd's `ZDICT_trainFromBuffer` searches less (`d=8, steps=4`): about a
+third of the time, for dictionaries typically 0.5% worse.
 """
 function train_dictionary(samples::AbstractVector{<:AbstractVector{UInt8}}; dict_size::Integer=112640,
                           level::Integer=3, algorithm::Symbol=:fastcover,
@@ -304,14 +325,16 @@ function train_dictionary(samples::AbstractVector{<:AbstractVector{UInt8}}; dict
     function trial(c)
         kk, dd = c
         ids, freqs = idsets[dd]
-        content = select_segments(buf, ids, copy(freqs), cap, kk, dd)
+        content = select_segments(buf, ids, freqs, cap, kk, dd)
         length(content) < 8 && return (typemax(Int), content)
         single && return (0, content)
-        rd = ZstandardDictionary(content)
+        # scored as libzstd does, with the dictionary prepared once (a CDict)
+        rd = prepare_dictionary(ZstandardDictionary(content); level)
         cc = CompressionContext()
+        out = UInt8[]
         sz = 0
         for smp in test
-            sz += length(compress_frame!(cc, smp, level; dict=rd))
+            sz += length(compress_frame!(cc, smp, level; dict=rd, dest=out))
         end
         return (sz, content)
     end
