@@ -108,3 +108,33 @@ end
     end
     ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
 end
+
+@testset "Small literal runs reuse the dictionary's Huffman table" begin
+    # As libzstd's HUF_flags_preferRepeat (strategies below lazy, up to 1 KiB of
+    # literals): the dictionary's table codes even ~10 literals, where a
+    # flatness heuristic would otherwise store them raw.
+    train = [jrec(i) for i in 1:600]
+    dbytes = train_dictionary(train; dict_size=8 * 1024)
+    dict = parse_dictionary(dbytes)
+    recs = [jrec(i) for i in 3001:3200]
+    cctx = ccall((:ZSTD_createCCtx, Zstd_jll.libzstd), Ptr{Cvoid}, ())
+    dst = Vector{UInt8}(undef, 4096)
+    for level in (1, 3)
+        pd = prepare_dictionary(dict; level)
+        frames = [compress(r; dict=pd) for r in recs]
+        @test all(f -> decompress(f; dict) == recs[findfirst(==(f), frames)], frames[1:20])
+        # literal section type 3 (treeless) in the single compressed block
+        treeless = count(frames) do f
+            p = Zstandard.frame_header(f).header_size + 1
+            ((f[p] >> 1) & 3) == 2 && (f[p + 3] & 3) == 3
+        end
+        @test treeless > length(recs) ÷ 2
+        c = sum(recs) do r
+            Int(ccall((:ZSTD_compress_usingDict, Zstd_jll.libzstd), Csize_t,
+                      (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint),
+                      cctx, dst, length(dst), r, length(r), dbytes, length(dbytes), level))
+        end
+        @test sum(length, frames) <= c
+    end
+    ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
+end

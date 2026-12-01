@@ -1866,48 +1866,62 @@ function encode_literals!(cc::CompressionContext, dst::Vector{UInt8}, pos::Int, 
         while counts[maxsym + 1] == 0; maxsym -= 1; end
         largest = maximum(counts)
         largest == n && return write_rle_literals!(dst, pos, lit[1], n)
-        largest <= (n >> 7) + 4 && return write_raw_literals!(dst, pos, lp, n)
+        # libzstd's HUF_flags_preferRepeat: below lazy, up to 1 KiB of literals
+        # (at least 6, ZSTD_minLiteralsToCompress with a valid table) reuse the
+        # previous table (the dictionary's, at a frame's start) whenever it
+        # codes every literal present, before the flatness heuristic and
+        # without trying a new table; the minimum gain still applies below.
+        prefer = cc.params.strategy < S_LAZY && 6 <= n <= 1024 && cc.huf_prev_ok &&
+                 huf_cost(counts, maxsym, cc.huf_prev) < typemax(Int)
+        !prefer && largest <= (n >> 7) + 4 && return write_raw_literals!(dst, pos, lp, n)
         # ZSTD_minGain: compressed literals must save this much (less for btultra/btultra2)
         strat = Int(cc.params.strategy) + 1                 # libzstd's numbering
         min_gain = (n >> (strat >= 8 ? strat - 1 : 6)) + 2
         single = n < 256
         hs = single || n < 1024 ? 3 : (n < 16384 ? 4 : 5)
-        # Option A: reuse previous table (treeless)
-        reuse_cost = cc.huf_prev_ok ? huf_cost(counts, maxsym, cc.huf_prev) : typemax(Int)
-        # Option B: new table. For btultra and stronger, as libzstd's
-        # HUF_flags_optimalDepth, try each maximum code length and keep the one
-        # with the smallest description plus encoded size.
         tmp = cc.tmp
-        maxbits = HUF_MAX_BITS
-        if cc.params.strategy >= S_BTULTRA
-            nsym = count(>(0), view(counts, 1:maxsym+1))
-            best_total = typemax(Int)
-            for mb in max(highbit(max(nsym - 1, 1)) + 1, 5):HUF_MAX_BITS
-                t0 = huf_lengths!(cc.lens, counts, maxsym, mb, cc.hsyms, cc.hfreq, cc.hparent)
-                huf_codes!(cc.huf, cc.lens, maxsym, t0)
-                hdr = write_huf_tree!(cc, tmp, 1, cc.huf) - 1
-                hdr < 0 && continue
-                total = huf_cost(counts, maxsym, cc.huf) + hdr
-                if total < best_total
-                    best_total = total; maxbits = mb
+        if prefer
+            treeless = true
+            t = cc.huf_prev
+            tpos = 1
+            length(tmp) < (11n >> 3) + 1024 && resize!(tmp, (11n >> 3) + 1024)
+        else
+            # Option A: reuse previous table (treeless)
+            reuse_cost = cc.huf_prev_ok ? huf_cost(counts, maxsym, cc.huf_prev) : typemax(Int)
+            # Option B: new table. For btultra and stronger, as libzstd's
+            # HUF_flags_optimalDepth, try each maximum code length and keep the one
+            # with the smallest description plus encoded size.
+            maxbits = HUF_MAX_BITS
+            if cc.params.strategy >= S_BTULTRA
+                nsym = count(>(0), view(counts, 1:maxsym+1))
+                best_total = typemax(Int)
+                for mb in max(highbit(max(nsym - 1, 1)) + 1, 5):HUF_MAX_BITS
+                    t0 = huf_lengths!(cc.lens, counts, maxsym, mb, cc.hsyms, cc.hfreq, cc.hparent)
+                    huf_codes!(cc.huf, cc.lens, maxsym, t0)
+                    hdr = write_huf_tree!(cc, tmp, 1, cc.huf) - 1
+                    hdr < 0 && continue
+                    total = huf_cost(counts, maxsym, cc.huf) + hdr
+                    if total < best_total
+                        best_total = total; maxbits = mb
+                    end
                 end
             end
-        end
-        tl = huf_lengths!(cc.lens, counts, maxsym, maxbits, cc.hsyms, cc.hfreq, cc.hparent)
-        huf_codes!(cc.huf, cc.lens, maxsym, tl)
-        new_cost = huf_cost(counts, maxsym, cc.huf)
-        # Huffman output can exceed n (codes up to 11 bits) before the raw fallback.
-        length(tmp) < (11n >> 3) + 1024 && resize!(tmp, (11n >> 3) + 1024)
-        # reuse the previous table when it costs no more than a new one with its
-        # description (HUF_compress_internal: oldSize <= hSize + newSize)
-        hdr = write_huf_tree!(cc, tmp, 1, cc.huf) - 1
-        hdr < 0 && (hdr = typemax(Int) >> 2)
-        treeless = reuse_cost < typemax(Int) && (reuse_cost <= new_cost + hdr || hdr + 12 >= n)
-        t = treeless ? cc.huf_prev : cc.huf
-        tpos = 1
-        if !treeless
-            tpos = write_huf_tree!(cc, tmp, 1, t)
-            tpos == 0 && return write_raw_literals!(dst, pos, lp, n)
+            tl = huf_lengths!(cc.lens, counts, maxsym, maxbits, cc.hsyms, cc.hfreq, cc.hparent)
+            huf_codes!(cc.huf, cc.lens, maxsym, tl)
+            new_cost = huf_cost(counts, maxsym, cc.huf)
+            # Huffman output can exceed n (codes up to 11 bits) before the raw fallback.
+            length(tmp) < (11n >> 3) + 1024 && resize!(tmp, (11n >> 3) + 1024)
+            # reuse the previous table when it costs no more than a new one with its
+            # description (HUF_compress_internal: oldSize <= hSize + newSize)
+            hdr = write_huf_tree!(cc, tmp, 1, cc.huf) - 1
+            hdr < 0 && (hdr = typemax(Int) >> 2)
+            treeless = reuse_cost < typemax(Int) && (reuse_cost <= new_cost + hdr || hdr + 12 >= n)
+            t = treeless ? cc.huf_prev : cc.huf
+            tpos = 1
+            if !treeless
+                tpos = write_huf_tree!(cc, tmp, 1, t)
+                tpos == 0 && return write_raw_literals!(dst, pos, lp, n)
+            end
         end
         GC.@preserve tmp begin
             q = pointer(tmp)
