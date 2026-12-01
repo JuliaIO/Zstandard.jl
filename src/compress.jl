@@ -101,9 +101,10 @@ libzstd's advanced parameters (`ZSTD_c_windowLog` etc.):
 
 - `window_log` (10-30): log2 of the maximum match distance (window size)
 - `hash_log` (6-27): log2 of the main hash table size
-- `chain_log` (6-28): log2 of the chain / secondary table size (unused by the
-  greedy and lazy strategies, whose row-based match finder sizes rows from
-  `search_log`, as in libzstd)
+- `chain_log` (6-28): log2 of the chain / secondary table size (for the
+  greedy and lazy strategies, used only by the hash chains of windows of at
+  most 16 KiB; their row-based match finder sizes rows from `search_log`, as
+  in libzstd)
 - `search_log` (1-26): log2 of the number of match candidates searched
 - `min_match` (3-7): minimum match length searched for (the match finders
   use 4-7 for fast/dfast, 4-6 for greedy/lazy, 3-4 for btopt/btultra)

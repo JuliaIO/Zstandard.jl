@@ -240,29 +240,61 @@ end
     end
 end
 
-@testset "Small dictionaries: rows wide as libzstd's hash chains" begin
-    # libzstd's CDict uses hash chains below a 16 KiB window (greedy to lazy2);
-    # with rows of 16, records starting alike only reach the latest few
-    # dictionary records and miss longer matches (4% larger at levels 4 and 6)
+@testset "Hash chains for small windows (greedy to lazy2)" begin
+    E = Zstandard.Encoder
+    # libzstd's CDict uses hash chains below a 16 KiB window, and so do the
+    # inputs using it: records starting alike reach every earlier record, where
+    # rows keep only the latest few and miss longer matches (4% larger at
+    # levels 4 and 6 with rows of 16)
     dbytes = train_dictionary([jrec(i) for i in 1:400]; dict_size=4 * 1024)
     dict = parse_dictionary(dbytes)
     recs = [jrec(i) for i in 100001:100300]
-    big = reduce(vcat, [jrec(i) for i in 900:1400])                # > 32 KiB
+    mid = reduce(vcat, [jrec(i) for i in 900:1100])[1:20_000]
+    big = reduce(vcat, [jrec(i) for i in 900:1400])                # > the prepared window
     for level in (4, 5, 6, 7)
         pd = prepare_dictionary(dict; level)
-        @test pd.rlog == 6
+        @test pd.hc
         frames = [compress(r; dict=pd) for r in recs]
         @test all(i -> decompress(frames[i]; dict) == recs[i], eachindex(recs))
+        @test all(i -> libzstd_decode(frames[i], dbytes) == recs[i], 1:20)
         @test sum(length, frames) <= 1.005 * libzstd_sizes(recs, dbytes, level)
-        # inputs too large to attach load the dictionary instead (the
-        # context's own rows are narrower)
-        @test !Zstandard.Encoder.use_prepared(pd, length(big), nothing)
-        c = compress(big; dict=pd)
-        @test decompress(c; dict) == big && libzstd_decode(c, dbytes) == big
-        @test c == compress(big; level, dict)
+        for x in (mid, big)
+            c = compress(x; dict=pd)
+            @test decompress(c; dict) == x && libzstd_decode(c, dbytes) == x
+        end
+        cc = E.CompressionContext()
+        E.compress_frame!(cc, mid, level; dict=pd)
+        # chains whether attached or copied (greedy copies above 16 KiB)
+        @test cc.hc && cc.attached == (length(mid) <= E.attach_cutoff(pd.params))
+        @test !E.use_prepared(pd, length(big), nothing)
+        @test compress(big; dict=pd) == compress(big; level, dict)
     end
-    # larger dictionaries keep libzstd's rows
+    # larger dictionaries, and inputs over 16 KiB, keep libzstd's rows
     dbig = parse_dictionary(train_dictionary([jrec(i) for i in 1:2000]; dict_size=32 * 1024))
-    pd = prepare_dictionary(dbig; level=5)
-    @test pd.rlog == Zstandard.Encoder.row_log(pd.params)
+    @test !prepare_dictionary(dbig; level=5).hc
+    cc = E.CompressionContext()
+    small = reduce(vcat, [jrec(i) for i in 1:200])
+    for level in (4, 5, 6, 7, 8)
+        for (x, hc) in ((small[1:300], true), (small[1:16_384], true), (small[1:16_385], false), (small, false))
+            c = E.compress_frame!(cc, x, level)
+            @test cc.hc == hc
+            @test decompress(c) == x && libzstd_decode(c, UInt8[]) == x
+        end
+    end
+    # Tuning.small_window_hash_chains = false: rows everywhere
+    old = E.set_tuning!(E.Tuning(small_window_hash_chains=false))
+    try
+        @test !prepare_dictionary(dict; level=5).hc
+        E.compress_frame!(cc, small[1:300], 5)
+        @test !cc.hc
+        @test decompress(compress(recs[1]; dict=prepare_dictionary(dict; level=5)); dict) == recs[1]
+    finally
+        E.set_tuning!(old)
+    end
+    # the chain wraps: inputs far longer than 2^chain_log stay correct
+    x = reduce(vcat, [jrec(i) for i in 1:150])[1:16_000]
+    for strategy in (:greedy, :lazy, :lazy2)
+        c = compress(x; level=6, chain_log=6, hash_log=8, search_log=6, strategy)
+        @test decompress(c) == x && libzstd_decode(c, UInt8[]) == x
+    end
 end
