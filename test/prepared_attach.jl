@@ -5,7 +5,7 @@ using Zstd_jll
 
 # Prepared dictionaries searched in place ("attached") for small inputs, instead
 # of copying their tables into the context: fast and dfast up to 8 KiB, greedy
-# 16 KiB, lazy, lazy2 and btlazy2 32 KiB (the optimal parser still copies).
+# 16 KiB, lazy, lazy2 and btlazy2 32 KiB, the optimal parser 256 KiB.
 
 jrec(i) = Vector{UInt8}("{\"id\":$(i),\"user\":\"user$(i % 97)\",\"email\":\"u$(i)@example.com\"," *
     "\"active\":$(isodd(i)),\"score\":$(i * 37 % 1000),\"tags\":[\"t$(i % 7)\",\"t$(i % 11)\"]," *
@@ -30,7 +30,7 @@ end
     big = reduce(vcat, [jrec(i) for i in 900:1200])            # ~45 KB
     inputs = [jrec(5000), UInt8[], UInt8[0x41], big[1:4000], big[1:8192], big[1:8193],
               big[1:16384], big[1:16385], big[1:32768], big[1:32769], big]
-    for level in (-5, -1, 1, 2, 3, 4, 5, 6, 9, 11, 12, 13)
+    for level in (-5, -1, 1, 2, 3, 4, 5, 6, 9, 11, 12, 13, 16, 19, 22)
         pd = prepare_dictionary(dict; level)
         ctx = ZstandardCompressionContext(; level, dict=pd)
         out = UInt8[]
@@ -55,8 +55,7 @@ end
         pd = pds[mod1(k, 5)]
         d = isodd(k) ? jrec(7000 + k) : big[1:min(length(big), 1500k)]
         c = Zstandard.Encoder.compress_frame!(cc, d, pd.level; dict=pd)
-        # attached only for small inputs (that fit the prepared window), and
-        # not for the optimal parser
+        # attached only for small inputs (that fit the prepared window)
         @test cc.attached == (length(d) <= Zstandard.Encoder.attach_cutoff(pd.params) &&
                               Zstandard.Encoder.use_prepared(pd, length(d), nothing))
         @test decompress(c; dict=Zstandard.ZstandardDictionary(pd)) == d
@@ -66,7 +65,7 @@ end
     end
 
     # streams: pledged, and unpledged (decided when the stream finishes)
-    for level in (3, 6, 12), d in (jrec(9000), big[1:8000], big[1:30000], big), pledged in (nothing, length(d))
+    for level in (3, 6, 12, 19), d in (jrec(9000), big[1:8000], big[1:30000], big), pledged in (nothing, length(d))
         pd = prepare_dictionary(dict; level)
         io = IOBuffer()
         s = ZstandardCompressorStream(io; dict=pd, pledged_size=pledged, close_io=false)
@@ -75,4 +74,37 @@ end
         @test decompress(c; dict) == d
         @test libzstd_decode(c, dbytes) == d
     end
+end
+
+@testset "Optimal parser statistics from the dictionary" begin
+    # the first block's prices start from the dictionary's entropy tables, as
+    # libzstd's ZSTD_rescaleFreqs: literal frequency 2^(11 - code length)
+    train = [jrec(i) for i in 1:600]
+    dbytes = train_dictionary(train; dict_size=8 * 1024)
+    dict = parse_dictionary(dbytes)
+    pd = prepare_dictionary(dict; level=19)
+    cc = Zstandard.Encoder.CompressionContext()
+    Zstandard.Encoder.use_prepared!(cc, pd, 300)
+    @test cc.huf_prev_ok
+    Zstandard.Encoder.seed_stats_dict!(cc)
+    h = cc.huf_prev
+    for lit in (0x22, 0x61, 0x7a)          # '"', 'a', 'z'
+        b = Int(h.nbits[lit + 1])
+        @test cc.opt.litf[lit + 1] == (b > 0 ? 1 << (11 - b) : 1)
+    end
+    # end to end: small records compress at least as well as with libzstd
+    recs = [jrec(i) for i in 3001:3200]
+    cctx = ccall((:ZSTD_createCCtx, Zstd_jll.libzstd), Ptr{Cvoid}, ())
+    dst = Vector{UInt8}(undef, 4096)
+    for level in (16, 19)
+        pd = prepare_dictionary(dict; level)
+        jl = sum(r -> length(compress(r; dict=pd)), recs)
+        c = sum(recs) do r
+            Int(ccall((:ZSTD_compress_usingDict, Zstd_jll.libzstd), Csize_t,
+                      (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint),
+                      cctx, dst, length(dst), r, length(r), dbytes, length(dbytes), level))
+        end
+        @test jl <= 1.01 * c
+    end
+    ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
 end

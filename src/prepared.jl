@@ -124,10 +124,10 @@ end
 
 """Largest input for which a prepared dictionary's tables are searched in place
 (attached) rather than copied into the context, per strategy (libzstd's
-attachDictSizeCutoffs); 0 where attaching is not implemented."""
+attachDictSizeCutoffs)."""
 attach_cutoff(p::CParams) = p.strategy <= S_DFAST ? 8 << 10 :
                             p.strategy == S_GREEDY ? 16 << 10 :
-                            p.strategy <= S_BTLAZY2 ? 32 << 10 : 0
+                            p.strategy <= S_BTLAZY2 ? 32 << 10 : 256 << 10
 
 """
 Set up `cc` from a prepared dictionary (instead of reset_context! + loading the
@@ -144,13 +144,15 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
         q = compression_parameters(pd.level, n, pd.overrides)
         own = CParams(p.window_log, min(p.chain_log, q.chain_log), min(p.hash_log, q.hash_log),
                       p.search_log, p.min_match, p.target_length, p.strategy)
-        reset_context!(cc, own, pd.level)
+        # (the optimal parser's 3-byte table indexes the input only: size it so)
+        reset_context!(cc, own, pd.level; h3log=min(HASHLOG3_MAX, q.window_log))
         cc.attached = true
         cc.dhtab = pd.htab; cc.dhlog = p.hash_log
         cc.dctab = pd.ctab
-        cc.dclog = is_row(p) ? row_log(p) : p.strategy == S_BTLAZY2 ? p.chain_log - 1 : p.chain_log
+        bt = p.strategy >= S_BTLAZY2           # binary tree (btlazy2 and the optimal parser)
+        cc.dclog = is_row(p) ? row_log(p) : bt ? p.chain_log - 1 : p.chain_log
         # tree slots hold the last 2^dclog inserted positions
-        cc.dlow = p.strategy == S_BTLAZY2 ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : 0
+        cc.dlow = bt ? max(0, pd.next_to_update - 1 - (1 << cc.dclog)) : 0
         # the own tables index the input only (rows insert lazily from here)
         cc.next_to_update = length(pd.dict.content) + 1
     else
