@@ -31,6 +31,85 @@ const MIN_MATCH = 3
 
 @enum Strategy S_FAST S_DFAST S_GREEDY S_LAZY S_LAZY2 S_BTLAZY2 S_BTOPT S_BTULTRA S_BTULTRA2
 
+"""
+    Tuning
+
+The encoder's choices that depart from libzstd's: each was measured to give
+smaller output (or faster compression) on common inputs, with libzstd's choice
+kept as the alternative. Two presets: `TUNING_DEFAULT` (these departures) and
+`TUNING_LIBZSTD` (libzstd's choices). Even with `TUNING_LIBZSTD` the output is
+not byte-identical to libzstd's: the match finders differ in places (rows for
+libzstd's small-window hash chains, the optimal parser's details).
+
+The setting in use is `tuning()`, read when a frame starts (and when a
+dictionary is prepared or trained); set it with `set_tuning!`. It is internal
+for now (a user-facing switch, e.g. with Preferences.jl, can build on it).
+
+Fields (default; libzstd):
+- `dms_far_min4` (4096; no limit): with an attached dictionary at fast and
+  dfast with a minimum match of 4, a 4-byte match further back than this is
+  skipped, as its offset costs about as much as the literals it replaces (up
+  to 3% smaller output on small text records with 16-64 KB dictionaries, never
+  larger in `test/benchmark/dict_sweep.jl`).
+- `attach_own_log_extra` (1; 0): an attached dictionary's input gets its own
+  hash tables this many sizes above the input's parameter row (fewer
+  collisions, slightly smaller output at fast and dfast, no measurable cost).
+- `prepared_fast_hash_log_max` (16; 0, off): a prepared dictionary's fast and
+  dfast hash table is sized for the dictionary, up to 2^this entries, rather
+  than libzstd's CDict row (1.5% smaller output on small JSON records at level
+  1; searched in place, so its size costs nothing per call).
+- `prepared_rows_within_window` (true; false): a prepared dictionary's row
+  tables (greedy to lazy2) are capped at 2^window_log entries, which already
+  cover every dictionary and input position (smaller tables to copy).
+- `window_per_position` (true; false): fast and dfast reach a full window back
+  from each position; libzstd's bound is per block (window - block size at a
+  block's start). Matters only for inputs larger than the window (2.5-3.6%
+  smaller output at levels 1 and 3 with window_log=17).
+- `train_steps` (8; 4) and `train_d` (0, both 6 and 8; 8): `train_dictionary`'s
+  default search (`ZDICT_trainFromBuffer`'s is d=8, steps=4): 0.5% better
+  dictionaries for three times the training time.
+"""
+Base.@kwdef struct Tuning
+    dms_far_min4::Int = 4096
+    attach_own_log_extra::Int = 1
+    prepared_fast_hash_log_max::Int = 16
+    prepared_rows_within_window::Bool = true
+    window_per_position::Bool = true
+    train_steps::Int = 8
+    train_d::Int = 0
+end
+
+const TUNING_DEFAULT = Tuning()
+const TUNING_LIBZSTD = Tuning(dms_far_min4=typemax(Int), attach_own_log_extra=0,
+                              prepared_fast_hash_log_max=0, prepared_rows_within_window=false,
+                              window_per_position=false, train_steps=4, train_d=8)
+const CURRENT_TUNING = Ref(TUNING_DEFAULT)
+
+"""
+    tuning() -> Tuning
+
+The encoder tuning in use (see `Tuning`).
+"""
+tuning() = CURRENT_TUNING[]
+
+"""
+    set_tuning!(t::Tuning) -> Tuning
+
+Use `t` for frames started (and dictionaries prepared or trained) from now on,
+in every task: a process-wide setting, not for switching per call. Returns the
+previous setting.
+"""
+function set_tuning!(t::Tuning)
+    t.dms_far_min4 >= 4 || throw(ArgumentError("dms_far_min4 must be at least 4"))
+    0 <= t.attach_own_log_extra <= 4 || throw(ArgumentError("attach_own_log_extra must be in 0:4"))
+    0 <= t.prepared_fast_hash_log_max <= 30 || throw(ArgumentError("prepared_fast_hash_log_max must be in 0:30"))
+    t.train_steps >= 1 || throw(ArgumentError("train_steps must be at least 1"))
+    t.train_d in (0, 6, 8) || throw(ArgumentError("train_d must be 0 (6 and 8), 6 or 8"))
+    old = CURRENT_TUNING[]
+    CURRENT_TUNING[] = t
+    return old
+end
+
 struct CParams
     window_log::Int
     chain_log::Int
@@ -660,14 +739,11 @@ end
 # time; the repcode is checked at ip + 1, then the own table, then the
 # dictionary's. The step grows with the distance from the last match.
 #
-# One departure: a 4-byte match further back than DMS_FAR_MIN4 is skipped. Its
-# offset costs about as much as the four literals it replaces (up to 3% smaller
-# output on small text records with 16-64 KB dictionaries, never larger in
-# test/benchmark/dict_sweep.jl).
-const DMS_FAR_MIN4 = 4096
+# One departure (Tuning.dms_far_min4): a 4-byte match further back than `far4`
+# is skipped.
 function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Vector{Int32}, dhlog::Int,
                          mls::Int, step::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
-                         lowlimit::Int, rep1::Int, rep2::Int, window::Int)
+                         lowlimit::Int, rep1::Int, rep2::Int, window::Int, far4::Int)
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
@@ -705,7 +781,7 @@ function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Ve
                 end
                 mp = ptr_of(m, base)
                 ml = zcount(ip + 4, mp + 4, iend) + 4
-                if ml == 4 && cur - m > DMS_FAR_MIN4
+                if ml == 4 && cur - m > far4
                     ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + step
                     continue
                 end
@@ -743,7 +819,7 @@ end
 function parse_dfast_dms!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall::Vector{Int32}, hslog::Int,
                           dlong::Vector{Int32}, dllog::Int, dsmall::Vector{Int32}, dslog::Int,
                           mls::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
-                          lowlimit::Int, rep1::Int, rep2::Int, window::Int)
+                          lowlimit::Int, rep1::Int, rep2::Int, window::Int, far4::Int)
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
@@ -807,7 +883,7 @@ function parse_dfast_dms!(ss::SeqStore, hlong::Vector{Int32}, hllog::Int, hsmall
                     else
                         m = s
                         ml = zcount(ip + 4, ptr_of(m, base) + 4, iend) + 4
-                        if ml == 4 && cur - m > DMS_FAR_MIN4
+                        if ml == 4 && cur - m > far4
                             ip += ((ip - anchor) >> K_SEARCH_STRENGTH) + 1
                             continue
                         end
@@ -1642,6 +1718,8 @@ mutable struct CompressionContext
     # of `srcdict` in place so a call with the same dictionary copies only its input
     srcbuf::Vector{UInt8}
     srcdict::Vector{UInt8}
+    # the encoder tuning, read when the frame starts (reset_context!)
+    tuning::Tuning
 end
 
 function default_ctable(norm, al, tabsym, cumul)
@@ -1666,13 +1744,14 @@ function CompressionContext()
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
         zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[],
-        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[])
+        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[], tuning())
 end
 
 function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::Bool=true,
                         h3log::Int=min(HASHLOG3_MAX, p.window_log))
     cc.params = p
     cc.level = level
+    cc.tuning = tuning()
     hsize = 1 << p.hash_log
     length(cc.htab) != hsize && resize!(cc.htab, hsize)
     clear && fill!(cc.htab, Int32(0))
@@ -2294,6 +2373,10 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
     # matches may reach `window` bytes back from each position (checked per
     # position); none can reach before this
     lowlimit = max(1, pos_of(bstart, base) - window)
+    if p.strategy <= S_DFAST && !cc.tuning.window_per_position
+        # libzstd's fast parsers: one bound for the whole block, from its end
+        lowlimit = max(lowlimit, pos_of(bend, base) - window)
+    end
     n = Int(bend - bstart)
     if n < HASH_READ_SIZE + 4
         store_last_literals!(ss, bstart, n)
@@ -2303,11 +2386,12 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
     if cc.attached && p.strategy == S_FAST
         cc.prep1, cc.prep2 = parse_fast_dms!(ss, cc.htab, p.hash_log, cc.dhtab, cc.dhlog, mls,
                                              p.target_length, base, bstart, bend, lowlimit,
-                                             cc.prep1, cc.prep2, window)
+                                             cc.prep1, cc.prep2, window, cc.tuning.dms_far_min4)
     elseif cc.attached && p.strategy == S_DFAST
         cc.prep1, cc.prep2 = parse_dfast_dms!(ss, cc.htab, p.hash_log, cc.ctab, p.chain_log,
                                               cc.dhtab, cc.dhlog, cc.dctab, cc.dclog, mls,
-                                              base, bstart, bend, lowlimit, cc.prep1, cc.prep2, window)
+                                              base, bstart, bend, lowlimit, cc.prep1, cc.prep2, window,
+                                              cc.tuning.dms_far_min4)
     elseif p.strategy == S_FAST
         step = p.target_length + 1
         cc.prep1, cc.prep2 = parse_fast!(ss, cc.htab, p.hash_log, mls, step, base, bstart, bend,

@@ -83,14 +83,16 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     pwin = compression_parameters(level, dlen + PREPARED_DICT_SRC_HINT, ov)
     p = CParams(max(pwin.window_log, prow.window_log), prow.chain_log, prow.hash_log,
                 prow.search_log, prow.min_match, prow.target_length, prow.strategy)
-    if p.strategy <= S_DFAST && ov.hash_log < 0
+    t = tuning()
+    if p.strategy <= S_DFAST && ov.hash_log < 0 && t.prepared_fast_hash_log_max > 0
         # Small inputs search these tables in place (attach_cutoff), so their
         # size costs nothing per call: size the (long) hash table for the
         # dictionary rather than the level's small-input row, which collides
-        # far more often (1.5% larger output on small JSON records at level 1).
-        p = CParams(p.window_log, p.chain_log, max(p.hash_log, min(p.window_log + 1, 16)),
+        # far more often (Tuning.prepared_fast_hash_log_max).
+        p = CParams(p.window_log, p.chain_log,
+                    max(p.hash_log, min(p.window_log + 1, t.prepared_fast_hash_log_max)),
                     p.search_log, p.min_match, p.target_length, p.strategy)
-    elseif S_GREEDY <= p.strategy <= S_LAZY2
+    elseif S_GREEDY <= p.strategy <= S_LAZY2 && t.prepared_rows_within_window
         # The tables are copied on every use, so keep them tight: a chain of
         # 2^window_log entries already covers every dictionary + input position.
         p = CParams(p.window_log,
@@ -162,10 +164,10 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
     if 0 <= n <= attach_cutoff(p)
         # own tables sized for the input (never larger than the dictionary's);
         # everything else, the window included, as prepared
-        # (one size up from the input's row: fewer collisions, slightly smaller
-        # output at fast and dfast, at no measurable cost)
+        # (Tuning.attach_own_log_extra sizes up from the input's row)
         q = compression_parameters(pd.level, n, pd.overrides)
-        q = CParams(q.window_log, q.chain_log + 1, q.hash_log + 1, q.search_log, q.min_match, q.target_length, q.strategy)
+        k = tuning().attach_own_log_extra
+        q = CParams(q.window_log, q.chain_log + k, q.hash_log + k, q.search_log, q.min_match, q.target_length, q.strategy)
         own = CParams(p.window_log, min(p.chain_log, q.chain_log), min(p.hash_log, q.hash_log),
                       p.search_log, p.min_match, p.target_length, p.strategy)
         # (the optimal parser's 3-byte table indexes the input only: size it so)
