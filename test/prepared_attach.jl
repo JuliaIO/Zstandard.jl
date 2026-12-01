@@ -138,3 +138,34 @@ end
     end
     ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
 end
+
+@testset "Prepared dictionary parameters follow libzstd's CDict" begin
+    # libzstd sizes a CDict's parameter row for the dictionary + ~500 bytes, and
+    # small inputs use its strategy and search parameters: with a small
+    # dictionary the <= 16 KiB row, where level 5 is lazy rather than greedy
+    train = [jrec(i) for i in 1:600]
+    dbytes = train_dictionary(train; dict_size=8 * 1024)
+    dict = parse_dictionary(dbytes)
+    dlen = length(Zstandard.dictionary_content(dict))
+    for level in (1, 3, 5, 9, 12, 19)
+        row = Zstandard.Encoder.compression_parameters(level, dlen + 500)
+        p = prepare_dictionary(dict; level).params
+        @test p.strategy == row.strategy
+        @test (p.min_match, p.search_log, p.target_length) == (row.min_match, row.search_log, row.target_length)
+    end
+    @test prepare_dictionary(dict; level=5).params.strategy == Zstandard.Encoder.S_LAZY
+    # level 5 with this dictionary: within 1% of libzstd (was 2.1% larger as greedy)
+    recs = [jrec(i) for i in 3001:3200]
+    pd = prepare_dictionary(dict; level=5)
+    cctx = ccall((:ZSTD_createCCtx, Zstd_jll.libzstd), Ptr{Cvoid}, ())
+    dst = Vector{UInt8}(undef, 4096)
+    c = sum(recs) do r
+        Int(ccall((:ZSTD_compress_usingDict, Zstd_jll.libzstd), Csize_t,
+                  (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, Cint),
+                  cctx, dst, length(dst), r, length(r), dbytes, length(dbytes), 5))
+    end
+    ccall((:ZSTD_freeCCtx, Zstd_jll.libzstd), Csize_t, (Ptr{Cvoid},), cctx)
+    jl = sum(r -> length(compress(r; dict=pd)), recs)
+    @test jl <= 1.01 * c
+    @test all(r -> decompress(compress(r; dict=pd); dict) == r, recs[1:20])
+end
