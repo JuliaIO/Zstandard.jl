@@ -108,3 +108,43 @@ with_tuning(f, t) = (old = ET.set_tuning!(t); try f() finally ET.set_tuning!(old
     @test train_dictionary(jrecs; dict_size=2048) == train_dictionary(jrecs; dict_size=2048, d=nothing, steps=8)
     @test ET.tuning() === ET.TUNING_DEFAULT
 end
+
+@testset "Two dictionary candidates at the fast strategy" begin
+    # a prepared fast dictionary keeps each hash's newest position and, as
+    # libzstd's CDict, every third position (the others only into empty
+    # slots); attached inputs take the longer match of the two
+    recs = [Vector{UInt8}("{\"id\":$i,\"user\":\"user$(i % 97)\",\"email\":\"u$i@example.com\",\"note\":\"record $i\"}")
+            for i in 1:3000]
+    dbytes = train_dictionary(recs[1:2000]; dict_size=32 * 1024)
+    dict = parse_dictionary(dbytes)
+    test = recs[2001:2300]
+    c = dict.content
+    for level in (-1, 1, 2)
+        pd = prepare_dictionary(dict; level)
+        p = pd.params
+        @test p.strategy == ET.S_FAST
+        # the second table is libzstd's fill
+        ref = zeros(Int32, length(pd.htab))
+        GC.@preserve c ET.fill_sampled!(ref, p.hash_log, clamp(p.min_match, 4, 7), pointer(c), length(c) - 8)
+        @test pd.htab2 == ref && pd.htab != ref
+        both = [compress(r; dict=pd) for r in test]
+        for i in 1:20
+            @test decompress(both[i]; dict) == test[i]
+            @test libzstd_decode_tuning(both[i], dbytes) == test[i]
+        end
+        # with libzstd's tuning, that one table only
+        pl = with_tuning(() -> prepare_dictionary(dict; level), ET.Tuning(dms_fast_two_candidates=false))
+        @test isempty(pl.htab2) && pl.htab == ref
+        one = with_tuning(() -> [compress(r; dict=pl) for r in test], ET.Tuning(dms_fast_two_candidates=false))
+        @test all(i -> decompress(one[i]; dict) == test[i], 1:20)
+        # the longer of two candidates: no larger in total than either alone
+        newest = with_tuning(ET.Tuning(dms_fast_two_candidates=false)) do
+            pn = prepare_dictionary(dict; level)
+            copyto!(pn.htab, pd.htab)                    # the newest positions only
+            [compress(r; dict=pn) for r in test]
+        end
+        @test sum(length, both) <= min(sum(length, one), sum(length, newest))
+    end
+    # other strategies keep one table
+    @test isempty(prepare_dictionary(dict; level=3).htab2)
+end

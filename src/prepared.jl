@@ -32,6 +32,7 @@ struct PreparedDictionary
     overrides::ParameterOverrides
     params::CParams
     htab::Vector{Int32}
+    htab2::Vector{Int32}          # fast: a second hash table (Tuning.dms_fast_two_candidates)
     ctab::Vector{Int32}
     next_to_update::Int
     hc::Bool                      # greedy to lazy2: hash chains rather than rows
@@ -109,12 +110,25 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     hc = uses_hc(CParams(prow.window_log, p.chain_log, p.hash_log, p.search_log, p.min_match,
                          p.target_length, p.strategy))
     cc = CompressionContext()
+    htab2 = Int32[]
     reset_context!(cc, p, level; hc)
     apply_dict_entropy!(cc, dict)
     src = dict.content
     GC.@preserve src begin
         base = pointer(src)
-        load_dict!(cc, base, dlen)           # fast / dfast tables
+        load_dict!(cc, base, dlen)           # fast / dfast tables (each hash's newest position)
+        if p.strategy == S_FAST
+            # libzstd's CDict table (ZSTD_fillHashTableForCDict): every third
+            # position, the others only into empty slots; with
+            # dms_fast_two_candidates in addition to the newest positions
+            sampled = zeros(Int32, length(cc.htab))
+            fill_sampled!(sampled, p.hash_log, clamp(p.min_match, 4, 7), base, dlen - HASH_READ_SIZE)
+            if t.dms_fast_two_candidates
+                htab2 = sampled
+            else
+                copyto!(cc.htab, sampled)
+            end
+        end
         # Hash-chain and binary-tree strategies insert positions lazily; do it
         # now for every position whose 8-byte read stays inside the content.
         last = dlen - HASH_READ_SIZE
@@ -147,8 +161,22 @@ function prepare_dictionary(dict::ZstandardDictionary; level::Integer=3, kwargs.
     copy_ctable!(tables[1], cc.ll_prev); copy_ctable!(tables[2], cc.ml_prev); copy_ctable!(tables[3], cc.of_prev)
     huf = HufCTable(cc.huf_prev.maxsym, cc.huf_prev.tl, copy(cc.huf_prev.nbits), copy(cc.huf_prev.code),
                     zeros(Int, 16), zeros(Int, 16))
-    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), copy(cc.ctab), cc.next_to_update, hc,
+    return PreparedDictionary(dict, level, ov, p, copy(cc.htab), htab2, copy(cc.ctab), cc.next_to_update, hc,
                               tables..., huf, cc.huf_prev_ok)
+end
+
+"""Fill a fast hash table as libzstd's ZSTD_fillHashTableForCDict: positions
+1, 4, 7, ... (up to `last`) overwrite, the two after each only fill empty slots."""
+function fill_sampled!(tab::Vector{Int32}, hlog::Int, mls::Int, base::Ptr{UInt8}, last::Int)
+    i = 1
+    @inbounds while i + 2 <= last
+        for q in 0:2
+            h = zhash(ptr_of(i + q, base), hlog, mls) + 1
+            (q == 0 || tab[h] == 0) && (tab[h] = (i + q) % Int32)
+        end
+        i += 3
+    end
+    return tab
 end
 
 """Largest input for which a prepared dictionary's tables are searched in place
@@ -180,6 +208,7 @@ function use_prepared!(cc::CompressionContext, pd::PreparedDictionary, n::Intege
         reset_context!(cc, own, pd.level; h3log=min(HASHLOG3_MAX, q.window_log), hc=pd.hc)
         cc.attached = true
         cc.dhtab = pd.htab; cc.dhlog = p.hash_log
+        cc.dhtab2 = pd.htab2
         cc.dctab = pd.ctab
         bt = p.strategy >= S_BTLAZY2           # binary tree (btlazy2 and the optimal parser)
         cc.dclog = pd.hc ? p.chain_log : is_lazy_family(p) ? row_log(p) : bt ? p.chain_log - 1 : p.chain_log
