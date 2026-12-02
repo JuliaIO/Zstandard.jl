@@ -72,6 +72,14 @@ Fields (default; libzstd):
 - `small_window_hash_chains` (true; true): greedy to lazy2 search hash chains
   rather than rows when the window is at most 16 KiB (small inputs, and
   prepared dictionaries under ~16 KB), as libzstd. With false, rows always.
+- `dms_fast_two_candidates` (true; false): a prepared dictionary at the fast
+  strategy keeps two hash tables, one with each hash's newest position and
+  one filled as libzstd's CDict (every third position, the others only into
+  empty slots), and an attached input takes the longer of their two matches.
+  Which single candidate does better depends on the dictionary (up to 8%
+  either way at levels 1 and 2); both together give 0.8% smaller output at
+  the fast levels in `test/benchmark/dict_sweep.jl`'s sets (never larger),
+  for 0-15% more time per input. With false, the one table libzstd keeps.
 """
 Base.@kwdef struct Tuning
     dms_far_min4::Int = 4096
@@ -82,12 +90,14 @@ Base.@kwdef struct Tuning
     train_steps::Int = 8
     train_d::Int = 0
     small_window_hash_chains::Bool = true
+    dms_fast_two_candidates::Bool = true
 end
 
 const TUNING_DEFAULT = Tuning()
 const TUNING_LIBZSTD = Tuning(dms_far_min4=typemax(Int), attach_own_log_extra=0,
                               prepared_fast_hash_log_max=0, prepared_rows_within_window=false,
-                              window_per_position=false, train_steps=4, train_d=8)
+                              window_per_position=false, train_steps=4, train_d=8,
+                              dms_fast_two_candidates=false)
 const CURRENT_TUNING = Ref(TUNING_DEFAULT)
 
 """
@@ -750,7 +760,8 @@ end
 # is skipped.
 function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Vector{Int32}, dhlog::Int,
                          mls::Int, step::Int, base::Ptr{UInt8}, istart::Ptr{UInt8}, iend::Ptr{UInt8},
-                         lowlimit::Int, rep1::Int, rep2::Int, window::Int, far4::Int)
+                         lowlimit::Int, rep1::Int, rep2::Int, window::Int, far4::Int,
+                         dhtab2::Vector{Int32}=Int32[])
     ilimit = iend - HASH_READ_SIZE
     anchor = istart
     ip = istart
@@ -761,8 +772,9 @@ function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Ve
     rep2 > maxrep && (saved2 = rep2; rep2 = 0)
     rep1 > maxrep && (saved1 = rep1; rep1 = 0)
     step = max(step, 1)
-    GC.@preserve htab dhtab begin
-        ht = pointer(htab); dt = pointer(dhtab)
+    two = !isempty(dhtab2)
+    GC.@preserve htab dhtab dhtab2 begin
+        ht = pointer(htab); dt = pointer(dhtab); dt2 = pointer(dhtab2)
         @inbounds while ip < ilimit
             cur = pos_of(ip, base)
             h = zhash(ip, hlog, mls)
@@ -777,9 +789,20 @@ function parse_fast_dms!(ss::SeqStore, htab::Vector{Int32}, hlog::Int, dhtab::Ve
                 if midx > 0 && cur - midx <= window && load32(ptr_of(midx, base)) == load32(ip)
                     m = midx
                 else
-                    didx = Int(unsafe_load(dt, zhash(ip, dhlog, mls) + 1))
+                    dh = zhash(ip, dhlog, mls) + 1
+                    didx = Int(unsafe_load(dt, dh))
                     if didx >= lowlimit && didx > 0 && cur - didx <= window && load32(ptr_of(didx, base)) == load32(ip)
                         m = didx
+                    end
+                    if two
+                        # the second table's candidate, if it matches longer
+                        # (Tuning.dms_fast_two_candidates)
+                        d2 = Int(unsafe_load(dt2, dh))
+                        if d2 != didx && d2 >= lowlimit && d2 > 0 && cur - d2 <= window &&
+                           load32(ptr_of(d2, base)) == load32(ip) &&
+                           (m == 0 || zcount(ip + 4, ptr_of(d2, base) + 4, iend) > zcount(ip + 4, ptr_of(m, base) + 4, iend))
+                            m = d2
+                        end
                     end
                 end
                 if m == 0
@@ -1784,6 +1807,7 @@ mutable struct CompressionContext
     # may have been overwritten in it
     attached::Bool
     dhtab::Vector{Int32}; dhlog::Int
+    dhtab2::Vector{Int32}     # fast: the dictionary's second hash table (empty: none)
     dctab::Vector{Int32}; dclog::Int
     dlow::Int
     # one-shot input buffer [dictionary content | input], kept with the content
@@ -1818,7 +1842,7 @@ function CompressionContext()
         zeros(Int16, 16), FSECTable(), zeros(Int, 16), zeros(UInt8, 256),
         zeros(UInt8, 1024), zeros(UInt8, 1024), OptState(), 0, zeros(Int, 1024), zeros(Int, 1024),
         zeros(Int, 256), nothing, 0, zeros(Int32, 4 * 64), UInt8[],
-        false, Int32[], 0, Int32[], 0, 0, UInt8[], UInt8[], tuning(), false)
+        false, Int32[], 0, Int32[], Int32[], 0, 0, UInt8[], UInt8[], tuning(), false)
 end
 
 function reset_context!(cc::CompressionContext, p::CParams, level::Int; clear::Bool=true,
@@ -2461,7 +2485,7 @@ function parse_range!(cc::CompressionContext, base::Ptr{UInt8}, bstart::Ptr{UInt
     if cc.attached && p.strategy == S_FAST
         cc.prep1, cc.prep2 = parse_fast_dms!(ss, cc.htab, p.hash_log, cc.dhtab, cc.dhlog, mls,
                                              p.target_length, base, bstart, bend, lowlimit,
-                                             cc.prep1, cc.prep2, window, cc.tuning.dms_far_min4)
+                                             cc.prep1, cc.prep2, window, cc.tuning.dms_far_min4, cc.dhtab2)
     elseif cc.attached && p.strategy == S_DFAST
         cc.prep1, cc.prep2 = parse_dfast_dms!(ss, cc.htab, p.hash_log, cc.ctab, p.chain_log,
                                               cc.dhtab, cc.dhlog, cc.dctab, cc.dclog, mls,
